@@ -1,7 +1,8 @@
 #!/bin/sh
 # Wrap the GUI binary in a minimal macOS app bundle: "Disk Diet.app".
 # The `diskdiet` CLI next to the GUI binary is bundled too, so the Homebrew
-# cask can link it onto PATH.
+# cask can link it onto PATH, and so is the `diskdiet-menubar` icon when it
+# was built (`--features menubar`).
 # usage: scripts/bundle-macos.sh <path/to/diskdiet-gui> <out-dir> <version>
 set -eu
 BIN="$1"
@@ -18,6 +19,12 @@ if [ -x "$CLI" ]; then
 else
   echo "error: $CLI not found; build the diskdiet CLI first" >&2
   exit 1
+fi
+MENUBAR="$(dirname "$BIN")/diskdiet-menubar"
+if [ -x "$MENUBAR" ]; then
+  cp "$MENUBAR" "$APP/Contents/MacOS/diskdiet-menubar"
+else
+  echo "note: $MENUBAR not found; the app won't offer the menu bar icon" >&2
 fi
 cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST

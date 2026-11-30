@@ -38,6 +38,8 @@ const SURFACE: &[(&[&str], &[&str])] = &[
             "--no-docker",
             "--big",
             "--no-git",
+            "--no-ai",
+            "--no-ai-tools",
         ],
     ),
     (
@@ -57,6 +59,9 @@ const SURFACE: &[(&[&str], &[&str])] = &[
             "--no-docker",
             "--big",
             "--no-git",
+            "--no-ai",
+            "--no-ai-tools",
+            "--notify",
         ],
     ),
     (
@@ -134,6 +139,9 @@ fn every_config_key_still_parses() {
         big_min_size = "500MB"
         big_paths = ["~/Downloads"]
         update_check = false
+        keep_docker = ["postgres:*"]
+        notify_after_clean = false
+        ai_history_days = 60
 
         [[rules]]
         dir = "dist"
@@ -205,6 +213,36 @@ fn scan_json_keeps_its_fields() {
         assert!(item.get(k).is_some(), "scan --json items lost `{k}`");
     }
     assert_eq!(item["category"], "project");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn ai_items_use_the_ai_category() {
+    let home = sandbox("ai");
+    let blob = home.join(".cache/huggingface/hub/models--org--name/blobs/x");
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, vec![b'x'; 8192]).unwrap();
+    let out = diskdiet(
+        &[
+            "scan",
+            "--json",
+            "--no-projects",
+            "--no-caches",
+            "--no-docker",
+            "--min-size",
+            "0B",
+        ],
+        &home,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let item = &v["items"][0];
+    assert_eq!(item["category"], "ai");
+    assert_eq!(item["default_selected"], false);
     let _ = std::fs::remove_dir_all(home);
 }
 

@@ -30,9 +30,10 @@ use diskdiet::{stats, undo, VERSION};
 use icons::Icon;
 use theme::Palette;
 
-const CATEGORIES: [Category; 4] = [
+const CATEGORIES: [Category; 5] = [
     Category::Project,
     Category::Cache,
+    Category::Ai,
     Category::Docker,
     Category::Big,
 ];
@@ -78,6 +79,7 @@ fn main() -> eframe::Result {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Cleanup(Option<Category>),
+    Explore,
     Stats,
     Settings,
 }
@@ -188,6 +190,8 @@ struct Shared {
     done: Option<Finished>,
     restored: Option<Result<undo::Restored, String>>,
     update: Option<String>,
+    /// Explore view: folder -> children measured so far, and whether done.
+    explore: std::collections::HashMap<PathBuf, (Vec<diskdiet::explore::Entry>, bool)>,
 }
 
 struct Finished {
@@ -203,6 +207,8 @@ struct Toast {
     errors: Vec<String>,
     /// Id of a clean the toast offers to undo.
     undo: Option<u64>,
+    /// A "Never show this again" the toast offers to take back: (key, value).
+    unhide: Option<(String, String)>,
 }
 
 struct App {
@@ -211,7 +217,7 @@ struct App {
     // settings
     paths: Vec<String>,
     new_path: String,
-    include: [bool; 4],
+    include: [bool; 5],
     older_days: u32,
     min_mb: u32,
     git: bool,
@@ -225,6 +231,11 @@ struct App {
     gone: Vec<bool>,
     scanned: bool,
     warnings: Vec<String>,
+    docker_disk: Option<diskdiet::docker::DiskFile>,
+    // explore
+    explore_dir: PathBuf,
+    // automatic cleanup settings
+    auto: AutoSettings,
     // view state
     view: View,
     kind_filter: Option<String>,
@@ -258,6 +269,58 @@ struct App {
     /// Dev only: `DISKDIET_SNAPSHOT=out.bmp` saves a screenshot after the
     /// first scan and quits (used to make README images).
     snapshot: Option<(PathBuf, u32)>,
+}
+
+/// Settings → Automatic cleanup, as shown in the form.
+#[derive(Clone, PartialEq)]
+struct AutoSettings {
+    on: bool,
+    /// Days between runs: 1, 7 or 30.
+    every_days: u64,
+    older_days: u32,
+    docker: bool,
+    trash: bool,
+    /// Low-space alert below this many GB; 0 = off.
+    alert_gb: u32,
+    notify: bool,
+}
+
+impl AutoSettings {
+    /// Read what's installed now.
+    fn load(home: &Path, cfg: &Config) -> Self {
+        let notify = cfg.notify_after_clean.unwrap_or(true);
+        let alert_gb = diskdiet::service::read(home, "alert")
+            .and_then(|j| {
+                let i = j.args.iter().position(|a| a == "--below")?;
+                diskdiet::util::parse_size(j.args.get(i + 1)?).ok()
+            })
+            .map(|b| (b / (1024 * 1024 * 1024)) as u32)
+            .unwrap_or(0);
+        match diskdiet::service::read(home, "clean")
+            .and_then(|j| diskdiet::service::CleanPlan::from_args(&j.args, j.every))
+        {
+            Some(plan) => AutoSettings {
+                on: true,
+                every_days: (plan.every.as_secs() / 86_400).max(1),
+                older_days: diskdiet::util::parse_duration(&plan.older_than)
+                    .map(|d| (d.as_secs() / 86_400) as u32)
+                    .unwrap_or(14),
+                docker: plan.docker,
+                trash: plan.trash,
+                alert_gb,
+                notify,
+            },
+            None => AutoSettings {
+                on: false,
+                every_days: 7,
+                older_days: 14,
+                docker: false,
+                trash: cfg.trash,
+                alert_gb,
+                notify,
+            },
+        }
+    }
 }
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -382,6 +445,30 @@ fn describe(item: &Item, home: &Path, smart: bool) -> RowView {
                 None,
             )
         }
+        What::Extra(e) => {
+            if let Some(w) = &e.warn {
+                pills.push((w.clone(), Tone::Warn));
+            }
+            let (icon, color) = match e.group {
+                diskdiet::extras::Group::Dev => (Icon::Layers, theme::CACHE_SLATE),
+                _ => (Icon::Sparkle, theme::AI_VIOLET),
+            };
+            (
+                if e.group == diskdiet::extras::Group::Dev {
+                    e.name.clone()
+                } else {
+                    format!("{} · {}", e.tool, e.name)
+                },
+                e.detail.clone(),
+                if e.group == diskdiet::extras::Group::Dev {
+                    e.tool.to_string()
+                } else {
+                    e.kind_label()
+                },
+                Chip::Glyph(icon, color),
+                e.reveal.clone(),
+            )
+        }
         What::Big { path, kind, .. } => {
             let name = path
                 .file_name()
@@ -442,6 +529,7 @@ fn category_icon(c: Option<Category>) -> Icon {
         Some(Category::Cache) => Icon::Layers,
         Some(Category::Docker) => Icon::Cube,
         Some(Category::Big) => Icon::File,
+        Some(Category::Ai) => Icon::Sparkle,
     }
 }
 
@@ -664,6 +752,7 @@ impl App {
         } else {
             cfg.paths.clone()
         };
+        let auto = AutoSettings::load(&home, &cfg);
         App {
             disk: disk_space(&home),
             stats: stats::load(),
@@ -682,7 +771,7 @@ impl App {
             cfg,
             paths,
             new_path: String::new(),
-            include: [true, true, true, false],
+            include: [true, true, true, true, false],
             git: true,
             settings_note: None,
             items: Arc::new(Vec::new()),
@@ -691,6 +780,9 @@ impl App {
             gone: Vec::new(),
             scanned: false,
             warnings: Vec::new(),
+            docker_disk: None,
+            explore_dir: dirs::home_dir().unwrap_or_default(),
+            auto,
             view: View::Cleanup(None),
             kind_filter: None,
             review_only: false,
@@ -720,7 +812,8 @@ impl App {
         o.older_than =
             (self.older_days > 0).then(|| Duration::from_secs(self.older_days as u64 * 86_400));
         o.min_size = self.min_mb as u64 * 1024 * 1024;
-        [o.projects, o.caches, o.docker, o.big] = self.include;
+        [o.projects, o.caches, o.ai_models, o.docker, o.big] = self.include;
+        o.ai_tools = o.ai_models;
         o.git = self.git;
         o
     }
@@ -834,6 +927,7 @@ impl App {
         }
         if let Some(scan) = s.scan.take() {
             self.warnings = scan.warnings;
+            self.docker_disk = scan.docker_disk;
             self.rows = scan
                 .items
                 .iter()
@@ -864,6 +958,7 @@ impl App {
                     },
                     errors: r.skipped,
                     undo: None,
+                    unhide: None,
                 },
                 Err(e) => Toast {
                     ok: false,
@@ -871,6 +966,7 @@ impl App {
                     body: e,
                     errors: Vec::new(),
                     undo: None,
+                    unhide: None,
                 },
             });
         }
@@ -922,6 +1018,7 @@ impl App {
                 undo: (o.trashed > 0)
                     .then(|| self.last_undo.as_ref().map(|c| c.at))
                     .flatten(),
+                unhide: None,
             });
             self.phase = Phase::Idle;
         }
@@ -1204,9 +1301,16 @@ impl App {
         ctx.request_repaint();
         if frames == 1 {
             match std::env::var("DISKDIET_SNAPSHOT_VIEW").as_deref() {
-                Ok("settings") => self.view = View::Settings,
+                Ok("settings" | "settings-bottom") => self.view = View::Settings,
                 Ok("stats") => self.view = View::Stats,
                 Ok("projects") => self.view = View::Cleanup(Some(Category::Project)),
+                Ok("ai") => self.view = View::Cleanup(Some(Category::Ai)),
+                Ok("explore") => {
+                    self.view = View::Explore;
+                    if let Ok(dir) = std::env::var("DISKDIET_SNAPSHOT_OPEN") {
+                        self.explore_dir = PathBuf::from(dir);
+                    }
+                }
                 Ok("review") => self.review_only = true,
                 Ok("folders") => {
                     self.view = View::Cleanup(Some(Category::Project));
@@ -1248,6 +1352,8 @@ impl App {
                 Key::Num5,
                 Key::Num6,
                 Key::Num7,
+                Key::Num8,
+                Key::Num9,
             ]
             .iter()
             .map(|k| i.consume_key(Modifiers::COMMAND, *k))
@@ -1297,8 +1403,10 @@ impl App {
             View::Cleanup(None),
             View::Cleanup(Some(Category::Project)),
             View::Cleanup(Some(Category::Cache)),
+            View::Cleanup(Some(Category::Ai)),
             View::Cleanup(Some(Category::Docker)),
             View::Cleanup(Some(Category::Big)),
+            View::Explore,
             View::Stats,
             View::Settings,
         ];
@@ -1342,6 +1450,7 @@ impl eframe::App for App {
                         self.welcome(ui, &p);
                     }
                 }
+                View::Explore => self.explore_view(ui, &p),
                 View::Stats => self.stats_view(ui, &p),
                 View::Settings => self.settings_view(ui, &p),
             });
@@ -1400,7 +1509,11 @@ impl App {
                     };
                     self.nav_item(ui, p, view, label, icon, count);
                 }
-                ui.add_space(14.0);
+                ui.add_space(10.0);
+                section_label(ui, "FIND", p);
+                ui.add_space(2.0);
+                self.nav_item(ui, p, View::Explore, "Explore", Icon::Map, None);
+                ui.add_space(10.0);
                 section_label(ui, "APP", p);
                 ui.add_space(2.0);
                 self.nav_item(ui, p, View::Stats, "Stats", Icon::Chart, None);
@@ -2087,6 +2200,7 @@ impl App {
         let color = if t.ok { p.ok } else { p.warn };
         let mut close = false;
         let mut undo_id = None;
+        let mut unhide = None;
         egui::Frame::new()
             .fill(color.gamma_multiply(0.10))
             .stroke(Stroke::new(1.0, color.gamma_multiply(0.45)))
@@ -2121,6 +2235,15 @@ impl App {
                         {
                             close = true;
                         }
+                        if let Some((k, v)) = &t.unhide {
+                            if ui
+                                .button(RichText::new("Undo").color(p.text))
+                                .on_hover_text("Show it again")
+                                .clicked()
+                            {
+                                unhide = Some((k.clone(), v.clone()));
+                            }
+                        }
                         if let Some(id) = t.undo {
                             if ui
                                 .button(RichText::new("Undo").color(p.text))
@@ -2139,6 +2262,81 @@ impl App {
         if let Some(id) = undo_id {
             self.start_restore(ui.ctx(), id);
         }
+        if let Some((k, v)) = unhide {
+            self.unhide(&k, &v);
+            self.toast = None;
+            self.start_scan(ui.ctx());
+        }
+        ui.add_space(10.0);
+    }
+
+    /// "Never show this again": remember it in the config and drop the row.
+    fn hide(&mut self, i: usize) {
+        let (key, value) = self.items[i].hide_entry(&self.home);
+        match config::add_to_list(&self.home, key, &value) {
+            Ok(_) => {
+                self.cfg = Config::load(&self.home).unwrap_or_default();
+                self.gone[i] = true;
+                self.selected[i] = false;
+                self.toast = Some(Toast {
+                    ok: true,
+                    title: format!("Hidden: {}", self.rows[i].name),
+                    body: "Find it again in Settings → Hidden items.".into(),
+                    errors: Vec::new(),
+                    undo: None,
+                    unhide: Some((key.to_string(), value)),
+                });
+            }
+            Err(e) => {
+                self.toast = Some(Toast {
+                    ok: false,
+                    title: "Couldn't hide that".into(),
+                    body: format!("{e:#}"),
+                    errors: Vec::new(),
+                    undo: None,
+                    unhide: None,
+                });
+            }
+        }
+    }
+
+    fn unhide(&mut self, key: &str, value: &str) {
+        let res = config::remove_from_list(&self.home, key, value);
+        self.cfg = Config::load(&self.home).unwrap_or_default();
+        if let Err(e) = res {
+            self.settings_note = Some((format!("Couldn't unhide: {e:#}"), false));
+        }
+    }
+
+    /// Docker Desktop's disk file holds space Docker no longer uses.
+    fn docker_disk_card(&self, ui: &mut Ui, p: &Palette) {
+        let Some(d) = &self.docker_disk else { return };
+        egui::Frame::new()
+            .fill(p.warn.gamma_multiply(0.08))
+            .stroke(Stroke::new(1.0, p.warn.gamma_multiply(0.4)))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Cube, 18.0, theme::DOCKER_BLUE);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Docker's disk file holds {} but only uses {}. ~{} is stuck.",
+                                human_bytes(d.on_disk),
+                                human_bytes(d.used),
+                                human_bytes(d.stuck())
+                            ))
+                            .strong()
+                            .color(p.text),
+                        );
+                        for a in d.advice() {
+                            ui.label(RichText::new(format!("· {a}")).size(12.0).color(p.dim));
+                        }
+                    });
+                });
+            });
         ui.add_space(10.0);
     }
 
@@ -2152,6 +2350,9 @@ impl App {
                 ui.label(RichText::new(w).size(12.0).color(p.warn));
             });
         }
+        if matches!(cat, None | Some(Category::Docker)) {
+            self.docker_disk_card(ui, p);
+        }
         self.kind_pills(ui, cat, p);
         ui.add_space(10.0);
 
@@ -2163,7 +2364,7 @@ impl App {
                 ui.add_space(8.0);
                 let msg = if !self.search.is_empty() || self.kind_filter.is_some() {
                     "Nothing matches your filter."
-                } else if cat == Some(Category::Big) && !self.include[3] {
+                } else if cat == Some(Category::Big) && !self.include[4] {
                     "Big files aren't scanned yet. Turn them on in Settings, then rescan."
                 } else {
                     "Nothing to clean here. Already lean."
@@ -2192,6 +2393,7 @@ impl App {
         let mut folder_toggle: Option<(PathBuf, bool)> = None;
         let mut folder_set: Option<(Vec<usize>, bool)> = None;
         let mut delete_one: Option<usize> = None;
+        let mut hide_one: Option<usize> = None;
         let mut sort_click: Option<SortKey> = None;
         let sort = self.sort;
         let rows = &self.rows;
@@ -2236,7 +2438,7 @@ impl App {
                     .column(Column::exact(104.0))
                     .column(Column::exact(108.0))
                     .column(Column::exact(118.0))
-                    .column(Column::exact(66.0))
+                    .column(Column::exact(92.0))
                     .header(30.0, |mut h| {
                         h.col(|ui| {
                             if check_widget(ui, master, p).clicked() && !busy {
@@ -2524,11 +2726,37 @@ impl App {
                                                 action = true;
                                             }
                                         }
+                                        if !busy
+                                            && icons::icon_button(
+                                                ui,
+                                                Icon::EyeOff,
+                                                p.faint,
+                                                p.text,
+                                                "Never show this again",
+                                            )
+                                            .clicked()
+                                        {
+                                            hide_one = Some(i);
+                                            action = true;
+                                        }
                                     });
                                 });
-                                if !action && !busy && row.response().clicked() {
+                                let resp = row.response();
+                                if !action && !busy && resp.clicked() {
                                     toggles.push(i);
                                 }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Never show this again").clicked() {
+                                        hide_one = Some(i);
+                                        ui.close();
+                                    }
+                                    if let Some(path) = &r.reveal {
+                                        if ui.button("Show in Finder").clicked() {
+                                            engine::reveal(path);
+                                            ui.close();
+                                        }
+                                    }
+                                });
                             }
                         });
                     });
@@ -2561,6 +2789,9 @@ impl App {
         }
         if let Some(i) = delete_one {
             self.pending = Some(vec![i]);
+        }
+        if let Some(i) = hide_one {
+            self.hide(i);
         }
         if let Some(k) = sort_click {
             self.sort = if self.sort.0 == k {
@@ -2958,9 +3189,409 @@ impl App {
         });
     }
 
+    /// Measure `dir`'s children in the background, filling in as each finishes.
+    fn explore_load(&self, ctx: &egui::Context, dir: &Path) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.explore.contains_key(dir) {
+                return;
+            }
+            s.explore.insert(dir.to_path_buf(), (Vec::new(), false));
+        }
+        let (shared, ctx, dir) = (self.shared.clone(), ctx.clone(), dir.to_path_buf());
+        std::thread::spawn(move || {
+            use rayon::prelude::*;
+            let entries = diskdiet::explore::list(&dir);
+            shared
+                .lock()
+                .unwrap()
+                .explore
+                .insert(dir.clone(), (entries.clone(), false));
+            ctx.request_repaint();
+            entries.par_iter().enumerate().for_each(|(k, e)| {
+                let size = diskdiet::explore::measure(e);
+                if let Some((list, _)) = shared.lock().unwrap().explore.get_mut(&dir) {
+                    if let Some(slot) = list.get_mut(k) {
+                        slot.size = size;
+                    }
+                }
+                ctx.request_repaint();
+            });
+            if let Some((_, done)) = shared.lock().unwrap().explore.get_mut(&dir) {
+                *done = true;
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// "What's big" map. Read-only: there's no delete button here on purpose.
+    fn explore_view(&mut self, ui: &mut Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let dir = self.explore_dir.clone();
+        self.explore_load(&ctx, &dir);
+        let (mut entries, done) = self
+            .shared
+            .lock()
+            .unwrap()
+            .explore
+            .get(&dir)
+            .cloned()
+            .unwrap_or_default();
+        diskdiet::explore::sort(&mut entries);
+        let total: u64 = entries.iter().map(|e| e.size).sum();
+        let mut go: Option<PathBuf> = None;
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Explore").size(21.0).strong().color(p.text));
+                ui.label(
+                    RichText::new("See what takes up space. Nothing here deletes anything.")
+                        .size(12.0)
+                        .color(p.dim),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Choose folder…").clicked() {
+                    if let Some(f) = pick_folder() {
+                        go = Some(PathBuf::from(f));
+                    }
+                }
+                if ui.button("Home").clicked() {
+                    go = Some(self.home.clone());
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        // Breadcrumb: ~ / code / app
+        ui.horizontal_wrapped(|ui| {
+            let (base, rest) = match dir.strip_prefix(&self.home) {
+                Ok(rest) => (self.home.clone(), rest.to_path_buf()),
+                Err(_) => (
+                    PathBuf::from("/"),
+                    dir.strip_prefix("/").unwrap_or(&dir).to_path_buf(),
+                ),
+            };
+            let mut at = base.clone();
+            let label = if base == self.home { "~" } else { "/" };
+            if ui.link(RichText::new(label).color(p.accent)).clicked() {
+                go = Some(at.clone());
+            }
+            for c in rest.components() {
+                at.push(c);
+                ui.label(RichText::new("›").color(p.faint));
+                let name = c.as_os_str().to_string_lossy().into_owned();
+                if at == dir {
+                    ui.label(RichText::new(name).strong().color(p.text));
+                } else if ui.link(RichText::new(name).color(p.accent)).clicked() {
+                    go = Some(at.clone());
+                }
+            }
+            ui.label(
+                RichText::new(if done {
+                    format!("  {}", human_bytes(total))
+                } else {
+                    format!("  {} so far, measuring…", human_bytes(total))
+                })
+                .size(12.0)
+                .color(p.dim),
+            );
+        });
+        ui.add_space(8.0);
+
+        if entries.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                if done {
+                    ui.label(RichText::new("This folder is empty.").color(p.dim));
+                } else {
+                    ui.spinner();
+                    ui.label(RichText::new("Measuring…").color(p.dim));
+                }
+            });
+        } else {
+            let avail = ui.available_size();
+            let list_w = 300.0_f32.min(avail.x * 0.4);
+            ui.horizontal_top(|ui| {
+                let map_w = (avail.x - list_w - 16.0).max(200.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(map_w, avail.y - 8.0), Sense::hover());
+                if let Some(path) = treemap(ui, rect, &entries, p) {
+                    go = Some(path);
+                }
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    ui.set_width(list_w);
+                    ui.label(RichText::new("Biggest here").strong().color(p.text));
+                    ui.add_space(4.0);
+                    for e in entries.iter().take(10) {
+                        ui.horizontal(|ui| {
+                            icons::icon(
+                                ui,
+                                if e.is_dir { Icon::Folder } else { Icon::File },
+                                14.0,
+                                p.faint,
+                            );
+                            let name = RichText::new(&e.name).color(if e.is_dir {
+                                p.accent
+                            } else {
+                                p.text
+                            });
+                            let resp = if e.is_dir {
+                                ui.add(egui::Label::new(name).truncate().sense(Sense::click()))
+                            } else {
+                                ui.add(egui::Label::new(name).truncate())
+                            };
+                            if resp.clicked() && e.is_dir {
+                                go = Some(e.path.clone());
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icons::icon_button(
+                                    ui,
+                                    Icon::Reveal,
+                                    p.faint,
+                                    p.text,
+                                    "Show in Finder",
+                                )
+                                .clicked()
+                                {
+                                    engine::reveal(&e.path);
+                                }
+                                ui.label(
+                                    RichText::new(human_bytes(e.size))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(p.dim),
+                                );
+                            });
+                        });
+                    }
+                });
+            });
+        }
+        if let Some(d) = go {
+            self.explore_dir = d;
+        }
+    }
+
+    /// Settings → Automatic cleanup: the background job, set up from here.
+    fn auto_card(&mut self, ui: &mut Ui, p: &Palette) {
+        let home = self.home.clone();
+        let installed = AutoSettings::load(&home, &self.cfg);
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Automatic cleanup").strong().color(p.text));
+            ui.horizontal(|ui| {
+                let c = if installed.on { p.ok } else { p.faint };
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.5, c);
+                ui.label(
+                    RichText::new(auto_status(&installed, &self.stats))
+                        .size(12.0)
+                        .color(p.dim),
+                );
+            });
+            ui.add_space(8.0);
+            let a = &mut self.auto;
+            setting_row(
+                ui,
+                p,
+                "Clean up automatically",
+                "Removes only what's safe without asking: old project folders, caches and (if you want) Docker leftovers.",
+                |ui| {
+                    toggle(ui, &mut a.on, p);
+                },
+            );
+            ui.add_enabled_ui(a.on, |ui| {
+                setting_row(ui, p, "How often", "", |ui| {
+                    egui::ComboBox::from_id_salt("auto-every")
+                        .selected_text(match a.every_days {
+                            1 => "Daily",
+                            30 => "Monthly",
+                            _ => "Weekly",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut a.every_days, 1, "Daily");
+                            ui.selectable_value(&mut a.every_days, 7, "Weekly");
+                            ui.selectable_value(&mut a.every_days, 30, "Monthly");
+                        });
+                });
+                setting_row(
+                    ui,
+                    p,
+                    "Only projects untouched for",
+                    "Projects you worked on more recently are left alone.",
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut a.older_days)
+                                .range(1..=3650)
+                                .suffix(" days"),
+                        );
+                    },
+                );
+                setting_row(
+                    ui,
+                    p,
+                    "Include Docker",
+                    "Stopped containers, dangling images and build cache.",
+                    |ui| {
+                        toggle(ui, &mut a.docker, p);
+                    },
+                );
+                setting_row(
+                    ui,
+                    p,
+                    "Move to Trash",
+                    "Undoable, but space comes back only after you empty the Trash.",
+                    |ui| {
+                        toggle(ui, &mut a.trash, p);
+                    },
+                );
+                setting_row(
+                    ui,
+                    p,
+                    "Notify after cleaning",
+                    "A short summary when it freed 100 MB or more.",
+                    |ui| {
+                        toggle(ui, &mut a.notify, p);
+                    },
+                );
+            });
+            setting_row(
+                ui,
+                p,
+                "Warn when free space drops below",
+                "Checks every hour. 0 turns it off.",
+                |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut a.alert_gb)
+                            .range(0..=4000)
+                            .suffix(" GB"),
+                    );
+                },
+            );
+            ui.add_space(6.0);
+            let changed = *a != installed;
+            ui.horizontal(|ui| {
+                if primary_button(ui, "  Apply  ", p.accent, p.on_accent, changed).clicked() {
+                    let note = self.apply_auto();
+                    self.settings_note = Some(note);
+                }
+                if changed && ui.button("Revert").clicked() {
+                    self.auto = installed.clone();
+                }
+            });
+        });
+    }
+
+    fn apply_auto(&mut self) -> (String, bool) {
+        use diskdiet::service;
+        let home = self.home.clone();
+        let a = self.auto.clone();
+        let res = (|| -> anyhow::Result<()> {
+            if a.on {
+                let paths = self
+                    .paths
+                    .iter()
+                    .map(|p| expand_tilde(p, &home))
+                    .filter_map(|p| p.canonicalize().ok())
+                    .collect::<Vec<_>>();
+                anyhow::ensure!(!paths.is_empty(), "add a folder to scan first");
+                let plan = service::CleanPlan {
+                    paths,
+                    every: Duration::from_secs(a.every_days * 86_400),
+                    older_than: format!("{}d", a.older_days),
+                    docker: a.docker,
+                    caches: true,
+                    trash: a.trash,
+                    notify: true,
+                };
+                service::install(&home, &plan.job())?;
+            } else {
+                service::remove(&home, "clean")?;
+            }
+            if a.alert_gb > 0 {
+                service::install(
+                    &home,
+                    &service::Job {
+                        name: "alert",
+                        every: Duration::from_secs(3600),
+                        args: vec![
+                            "alert".into(),
+                            "--below".into(),
+                            format!("{}GB", a.alert_gb),
+                        ],
+                    },
+                )?;
+            } else {
+                service::remove(&home, "alert")?;
+            }
+            config::set_bool(&home, "notify_after_clean", a.notify)?;
+            Ok(())
+        })();
+        self.cfg = Config::load(&home).unwrap_or_default();
+        self.auto = AutoSettings::load(&home, &self.cfg);
+        match res {
+            Ok(()) if a.on => ("Automatic cleanup is on".into(), true),
+            Ok(()) => ("Automatic cleanup is off".into(), true),
+            Err(e) => (format!("Couldn't set up automatic cleanup: {e:#}"), false),
+        }
+    }
+
+    /// Settings → Hidden items: everything "Never show this again" hid.
+    fn hidden_card(&mut self, ui: &mut Ui, p: &Palette) {
+        let mut unhide: Option<(&'static str, String)> = None;
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Hidden items").strong().color(p.text));
+            ui.label(
+                RichText::new(
+                    "Right-click a row (or use its eye button) to hide it from future scans.",
+                )
+                .size(12.0)
+                .color(p.dim),
+            );
+            ui.add_space(6.0);
+            let lists: [(&'static str, &Vec<String>, &str); 3] = [
+                ("protected", &self.cfg.protected, "Folder"),
+                ("skip_caches", &self.cfg.skip_caches, "Cache"),
+                ("keep_docker", &self.cfg.keep_docker, "Docker"),
+            ];
+            let mut any = false;
+            for (key, values, what) in lists {
+                for v in values {
+                    any = true;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(what).size(11.5).color(p.faint));
+                        ui.add(egui::Label::new(RichText::new(v).color(p.text)).truncate());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Unhide").clicked() {
+                                unhide = Some((key, v.clone()));
+                            }
+                        });
+                    });
+                }
+            }
+            if !any {
+                ui.label(RichText::new("Nothing hidden.").size(12.0).color(p.faint));
+            }
+        });
+        if let Some((k, v)) = unhide {
+            self.unhide(k, &v);
+            self.settings_note = Some((format!("{v} will show up in the next scan"), true));
+        }
+    }
+
     fn settings_view(&mut self, ui: &mut Ui, p: &Palette) {
         let home = self.home.clone();
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let mut area = egui::ScrollArea::vertical();
+        // Dev snapshots of the lower half of Settings.
+        if self.snapshot.is_some()
+            && std::env::var("DISKDIET_SNAPSHOT_VIEW").as_deref() == Ok("settings-bottom")
+        {
+            area = area.vertical_scroll_offset(1200.0); // lands on Automatic cleanup and Hidden items
+        }
+        area.show(ui, |ui| {
             ui.label(RichText::new("Settings").size(21.0).strong().color(p.text));
             ui.label(
                 RichText::new("Changes apply to the next scan. Save them to make them the default.")
@@ -3031,6 +3662,7 @@ impl App {
                 let descs = [
                     "node_modules, target, build, .venv and friends, next to their project files",
                     "npm, pnpm, Yarn, Cargo, Go, Xcode, Homebrew, Playwright and more",
+                    "Models (Ollama, Hugging Face, LM Studio…) and AI coding tools' caches and old chat history. Never selected for you except tool caches.",
                     "Images, stopped containers, unused volumes, build cache",
                     "Installers, archives, videos and backups in Downloads, Desktop, Documents, Movies",
                 ];
@@ -3134,6 +3766,31 @@ impl App {
                     },
                 );
                 self.update_check = check;
+                if cfg!(target_os = "macos") {
+                    if let Some(exe) = diskdiet::service::menubar::exe() {
+                        let was = diskdiet::service::menubar::installed(&home);
+                        let mut on = was;
+                        setting_row(
+                            ui,
+                            p,
+                            "Show in menu bar",
+                            "Free space at a glance, and quick cleanups. Starts when you log in.",
+                            |ui| {
+                                toggle(ui, &mut on, p);
+                            },
+                        );
+                        if on != was {
+                            let res = if on {
+                                diskdiet::service::menubar::install(&home, &exe, true)
+                            } else {
+                                diskdiet::service::menubar::uninstall(&home, true)
+                            };
+                            if let Err(e) = res {
+                                self.settings_note = Some((format!("Menu bar: {e:#}"), false));
+                            }
+                        }
+                    }
+                }
             });
             ui.add_space(12.0);
 
@@ -3190,57 +3847,9 @@ impl App {
             });
             ui.add_space(16.0);
 
-            card(ui, p, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Background cleanup").strong().color(p.text));
-                let installed = home
-                    .join("Library/LaunchAgents/dev.diskdiet.agent.plist")
-                    .exists()
-                    || home.join(".config/systemd/user/diskdiet.timer").exists();
-                ui.horizontal(|ui| {
-                    let c = if installed { p.ok } else { p.faint };
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 3.5, c);
-                    ui.label(
-                        RichText::new(if installed {
-                            "Installed"
-                        } else {
-                            "Not installed"
-                        })
-                        .size(12.0)
-                        .color(p.dim),
-                    );
-                });
-                ui.label(
-                    RichText::new(
-                        "Weekly cleanup of projects you haven't touched in 14 days, plus a notification when storage drops below 20 GB. Set it up from a terminal:",
-                    )
-                    .size(12.0)
-                    .color(p.dim),
-                );
-                ui.add_space(6.0);
-                let cmd = format!(
-                    "diskdiet service install {} --alert-below 20GB",
-                    self.paths.join(" ")
-                );
-                egui::Frame::new()
-                    .fill(p.input)
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&cmd).monospace().color(p.text));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icons::icon_button(ui, Icon::Copy, p.faint, p.text, "Copy")
-                                    .clicked()
-                                {
-                                    ui.ctx().copy_text(cmd.clone());
-                                }
-                            });
-                        });
-                    });
-            });
+            self.auto_card(ui, p);
+            ui.add_space(12.0);
+            self.hidden_card(ui, p);
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -3259,6 +3868,144 @@ impl App {
             });
         });
     }
+}
+
+/// "On · weekly · last run 2 days ago, freed 2.1 GB · next in about 5 days".
+fn auto_status(a: &AutoSettings, stats: &stats::Stats) -> String {
+    if !a.on {
+        return "Off".into();
+    }
+    let every = match a.every_days {
+        1 => "daily",
+        30 => "monthly",
+        _ => "weekly",
+    };
+    let days = |secs: u64| match secs / 86_400 {
+        0 => "today".to_string(),
+        1 => "1 day".to_string(),
+        d => format!("{d} days"),
+    };
+    let last = stats.history.iter().rev().find(|r| r.source == "auto");
+    match last {
+        Some(r) => {
+            let since = now_secs().saturating_sub(r.at);
+            let next = (a.every_days * 86_400).saturating_sub(since);
+            let ago = if since < 86_400 {
+                "today".to_string()
+            } else {
+                format!("{} ago", days(since))
+            };
+            let next = if next < 86_400 {
+                "soon".to_string()
+            } else {
+                format!("in about {}", days(next))
+            };
+            format!(
+                "On · {every} · last run {ago}, freed {} · next {next}",
+                human_bytes(r.freed + r.trashed)
+            )
+        }
+        None => format!("On · {every} · hasn't run yet"),
+    }
+}
+
+/// Paint a treemap of `entries` in `rect`. Returns a folder that was clicked.
+fn treemap(
+    ui: &mut Ui,
+    rect: Rect,
+    entries: &[diskdiet::explore::Entry],
+    p: &Palette,
+) -> Option<PathBuf> {
+    use diskdiet::explore::{squarify, Tile};
+    const MAX: usize = 60;
+    let shown = &entries[..entries.len().min(MAX)];
+    let rest: u64 = entries.iter().skip(MAX).map(|e| e.size).sum();
+    let mut sizes: Vec<u64> = shown.iter().map(|e| e.size).collect();
+    if rest > 0 {
+        sizes.push(rest);
+    }
+    let tiles = squarify(
+        &sizes,
+        Tile {
+            x: rect.left() as f64,
+            y: rect.top() as f64,
+            w: rect.width() as f64,
+            h: rect.height() as f64,
+        },
+    );
+    let painter = ui.painter_at(rect);
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let mut clicked = None;
+    for (k, t) in tiles.iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(t.x as f32, t.y as f32),
+            Vec2::new(t.w as f32, t.h as f32),
+        )
+        .shrink(1.0);
+        if r.width() <= 0.0 || r.height() <= 0.0 {
+            continue;
+        }
+        let entry = shown.get(k);
+        let base = match entry {
+            Some(e) if e.is_dir => p.accent,
+            Some(_) => theme::FILE_TAN,
+            None => theme::CACHE_SLATE,
+        };
+        let hovered = pointer.is_some_and(|pt| r.contains(pt));
+        let shade = 0.55 - 0.3 * (k as f32 / tiles.len().max(1) as f32);
+        let fill = base.gamma_multiply(if hovered { shade + 0.2 } else { shade });
+        painter.rect_filled(r, 4.0, fill);
+        let (name, size) = match entry {
+            Some(e) => (e.name.clone(), e.size),
+            None => (
+                format!("{} smaller items", entries.len() - shown.len()),
+                rest,
+            ),
+        };
+        if r.width() > 60.0 && r.height() > 30.0 {
+            let text = painter.layout(
+                name.clone(),
+                FontId::proportional(12.0),
+                p.text,
+                r.width() - 12.0,
+            );
+            painter.galley(r.min + Vec2::new(6.0, 5.0), text, p.text);
+            if r.height() > 46.0 {
+                painter.text(
+                    r.min + Vec2::new(6.0, 22.0),
+                    Align2::LEFT_TOP,
+                    human_bytes(size),
+                    FontId::monospace(11.0),
+                    p.dim,
+                );
+            }
+        }
+        let id = ui.scope_id().with(("explore-tile", k));
+        let resp = ui.interact(r, id, Sense::click());
+        if let Some(e) = entry {
+            let resp = resp.on_hover_text(format!(
+                "{}\n{}{}",
+                e.name,
+                human_bytes(e.size),
+                if e.is_dir {
+                    "\nClick to look inside"
+                } else {
+                    "\nClick to show in Finder"
+                }
+            ));
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                if e.is_dir {
+                    clicked = Some(e.path.clone());
+                } else {
+                    engine::reveal(&e.path);
+                }
+            }
+        }
+    }
+    clicked
 }
 
 /// Minimal 24-bit BMP writer (no image crate needed).

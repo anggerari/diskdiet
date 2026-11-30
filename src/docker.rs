@@ -113,6 +113,17 @@ impl Obj {
         }
     }
 
+    /// The plain name: "postgres:16", a container or volume name.
+    pub fn name(&self) -> &str {
+        self.label
+            .split(" · ")
+            .next()
+            .unwrap_or(&self.label)
+            .split(" (")
+            .next()
+            .unwrap_or_default()
+    }
+
     pub fn delete(&self) -> Result<()> {
         let args: Vec<&str> = match self.kind {
             Kind::Container => vec!["rm", &self.target],
@@ -349,6 +360,75 @@ pub fn usage() -> Result<Vec<DockerRow>> {
         .collect())
 }
 
+/// Docker Desktop's virtual disk on macOS (`Docker.raw`).
+#[derive(Clone, Debug)]
+pub struct DiskFile {
+    pub path: std::path::PathBuf,
+    /// Space the file really takes on disk.
+    pub on_disk: u64,
+    /// What Docker reports using (images, containers, volumes, build cache).
+    pub used: u64,
+}
+
+impl DiskFile {
+    /// Space held by the file that Docker isn't using.
+    pub fn stuck(&self) -> u64 {
+        self.on_disk.saturating_sub(self.used)
+    }
+
+    /// Worth telling someone about.
+    pub fn worth_reporting(&self) -> bool {
+        self.stuck() > STUCK_MIN
+    }
+
+    /// Plain-language advice for getting the space back.
+    pub fn advice(&self) -> [&'static str; 3] {
+        [
+            "Quit and reopen Docker Desktop; recent versions shrink the file when they start.",
+            "If it stays big: Docker Desktop → Troubleshoot → Clean / Purge data (this deletes all images, containers and volumes).",
+            "Or lower the disk limit in Docker Desktop → Settings → Resources.",
+        ]
+    }
+}
+
+/// Report stuck space above 2 GB.
+pub const STUCK_MIN: u64 = 2 * 1024 * 1024 * 1024;
+
+pub fn disk_file_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw")
+}
+
+/// Sum of the "Size" column of `docker system df`.
+pub fn parse_df_sizes(text: &str) -> u64 {
+    text.lines().map(parse_docker_size).sum()
+}
+
+/// How big Docker Desktop's disk file is compared with what Docker uses.
+/// macOS only; needs Docker running. Never changes anything.
+pub fn disk_file(home: &std::path::Path) -> Option<DiskFile> {
+    let path = disk_file_path(home);
+    let meta = std::fs::metadata(&path).ok()?;
+    #[cfg(unix)]
+    let on_disk = {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks() * 512
+    };
+    #[cfg(not(unix))]
+    let on_disk = meta.len();
+    let out = Command::new("docker")
+        .args(["system", "df", "--format", "{{.Size}}"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(DiskFile {
+        path,
+        on_disk,
+        used: parse_df_sizes(&String::from_utf8_lossy(&out.stdout)),
+    })
+}
+
 /// Bulk prune, like `docker system prune`. `all` also removes unused (not
 /// just dangling) images; `volumes` also removes unused volumes.
 pub fn prune(all: bool, volumes: bool) -> Result<()> {
@@ -389,6 +469,24 @@ mod tests {
         assert_eq!(parse_docker_size("462.9kB"), 462_900);
         assert_eq!(parse_docker_size("1.108GB"), 1_108_000_000);
         assert_eq!(parse_docker_size("N/A"), 0);
+    }
+
+    #[test]
+    fn stuck_space() {
+        assert_eq!(parse_df_sizes("2.1GB\n500MB\n0B\n1.0GB\n"), 3_600_000_000);
+        let gb = 1024 * 1024 * 1024;
+        let d = DiskFile {
+            path: "Docker.raw".into(),
+            on_disk: 10 * gb,
+            used: 3 * gb,
+        };
+        assert_eq!(d.stuck(), 7 * gb);
+        assert!(d.worth_reporting());
+        let small = DiskFile {
+            on_disk: 4 * gb,
+            ..d
+        };
+        assert!(!small.worth_reporting());
     }
 
     #[test]

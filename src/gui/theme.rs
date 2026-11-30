@@ -174,4 +174,5 @@ pub fn monogram(kind: &str) -> String {
 
 pub const DOCKER_BLUE: Color32 = Color32::from_rgb(0x3a, 0x8f, 0xd9);
 pub const CACHE_SLATE: Color32 = Color32::from_rgb(0x8a, 0x93, 0xa6);
+pub const AI_VIOLET: Color32 = Color32::from_rgb(0x8b, 0x6c, 0xd9);
 pub const FILE_TAN: Color32 = Color32::from_rgb(0xb8, 0x93, 0x5a);

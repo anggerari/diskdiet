@@ -125,6 +125,12 @@ struct Filters {
     /// Don't check git status of projects
     #[arg(long)]
     no_git: bool,
+    /// Skip downloaded AI models (Ollama, Hugging Face, LM Studio, ...)
+    #[arg(long)]
+    no_ai: bool,
+    /// Skip AI coding tools (Claude Code, Codex, opencode, Cursor, ...)
+    #[arg(long)]
+    no_ai_tools: bool,
 }
 
 #[derive(Args, Clone, Default)]
@@ -150,6 +156,9 @@ struct CleanFlags {
     /// Docker (with --yes): also remove unused volumes (may delete database data!)
     #[arg(long)]
     docker_volumes: bool,
+    /// Show a desktop notification when done, if 100 MB or more was freed
+    #[arg(long)]
+    notify: bool,
 }
 
 #[derive(Subcommand)]
@@ -237,18 +246,38 @@ impl Filters {
         o.docker = !self.no_docker;
         o.big = self.big;
         o.git = !self.no_git;
+        o.ai_models = !self.no_ai;
+        o.ai_tools = !self.no_ai_tools;
         Ok(o)
     }
 }
 
 fn gather(opts: &Options, cfg: &Config, home: &Path) -> Vec<Item> {
+    gather_scan(opts, cfg, home).items
+}
+
+fn gather_scan(opts: &Options, cfg: &Config, home: &Path) -> engine::Scan {
     let pb = spinner();
-    let scan = engine::gather(opts, cfg, home, &|m| pb.set_message(m.to_string()));
+    let mut scan = engine::gather(opts, cfg, home, &|m| pb.set_message(m.to_string()));
     pb.finish_and_clear();
-    for w in scan.warnings {
+    for w in std::mem::take(&mut scan.warnings) {
         eprintln!("  {} {w}", style("warning:").yellow());
     }
-    scan.items
+    scan
+}
+
+fn print_docker_disk(d: &docker::DiskFile) {
+    println!();
+    println!(
+        "{} Docker's disk file holds {} but Docker only uses {}. ~{} is stuck.",
+        style("note:").cyan(),
+        human_bytes(d.on_disk),
+        human_bytes(d.used),
+        style(human_bytes(d.stuck())).bold()
+    );
+    for a in d.advice() {
+        println!("  · {a}");
+    }
 }
 
 fn smart(cfg: &Config, flags: &CleanFlags) -> bool {
@@ -314,7 +343,8 @@ fn cmd_scan(filters: Filters, json: bool) -> Result<()> {
     let home = home()?;
     let cfg = Config::load(&home)?;
     let opts = filters.options(&cfg, &home)?;
-    let items = gather(&opts, &cfg, &home);
+    let scan = gather_scan(&opts, &cfg, &home);
+    let items = scan.items;
     let smart = cfg.smart_caches.unwrap_or(true);
     if json {
         let out = serde_json::json!({
@@ -352,6 +382,9 @@ fn cmd_scan(filters: Filters, json: bool) -> Result<()> {
                 );
             }
         }
+    }
+    if let Some(d) = &scan.docker_disk {
+        print_docker_disk(d);
     }
     Ok(())
 }
@@ -499,7 +532,16 @@ fn run_clean(title: &str, opts: Options, cfg: &Config, home: &Path, f: CleanFlag
             );
         }
     }
-    if let (Some(b), Some(after)) = (before, free_space(home)) {
+    let after = free_space(home);
+    let total = outcome.freed + outcome.trashed;
+    if f.notify && cfg.notify_after_clean.unwrap_or(true) && total >= NOTIFY_MIN {
+        let body = match (before, after) {
+            (Some(b), Some(a)) => format!("{} → {} free", human_bytes(b), human_bytes(a)),
+            _ => format!("{} item(s) cleaned", outcome.removed),
+        };
+        let _ = alert::notify(&format!("Disk Diet freed {}", human_bytes(total)), &body);
+    }
+    if let (Some(b), Some(after)) = (before, after) {
         println!(
             "  Free space: {} → {}",
             human_bytes(b),
@@ -523,11 +565,16 @@ fn run_clean(title: &str, opts: Options, cfg: &Config, home: &Path, f: CleanFlag
     Ok(())
 }
 
+/// Background cleans only notify when they made a real difference.
+const NOTIFY_MIN: u64 = 100 * 1024 * 1024;
+
 fn only(opts: &mut Options, projects: bool, caches: bool, docker: bool, big: bool) {
     opts.projects = projects;
     opts.caches = caches;
     opts.docker = docker;
     opts.big = big;
+    opts.ai_models = false;
+    opts.ai_tools = false;
 }
 
 fn cmd_clean(filters: Filters, f: CleanFlags) -> Result<()> {
@@ -557,11 +604,16 @@ fn cmd_docker(prune: bool, f: CleanFlags) -> Result<()> {
     }
     let home = home()?;
     let cfg = Config::load(&home)?;
+    let disk = docker::disk_file(&home).filter(|d| d.worth_reporting());
     if !prune {
         let mut opts = Options::from_config(&cfg, &home);
         only(&mut opts, false, false, true, false);
         opts.min_size = 0;
-        return run_clean("docker", opts, &cfg, &home, f);
+        let res = run_clean("docker", opts, &cfg, &home, f);
+        if let Some(d) = &disk {
+            print_docker_disk(d);
+        }
+        return res;
     }
     println!();
     println!("{}", style("Docker disk usage").bold());
@@ -804,35 +856,23 @@ fn cmd_service(action: ServiceCmd) -> Result<()> {
             } else {
                 paths
             };
-            let mut args = vec![
-                "clean".to_string(),
-                "--yes".into(),
-                "--older-than".into(),
+            let paths = paths
+                .into_iter()
+                .map(|p| {
+                    p.canonicalize()
+                        .with_context(|| format!("path not found: {}", p.display()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let plan = service::CleanPlan {
+                paths,
+                every,
                 older_than,
-            ];
-            if !with_docker {
-                args.push("--no-docker".into());
-            }
-            if no_caches {
-                args.push("--no-caches".into());
-            }
-            if trash {
-                args.push("--trash".into());
-            }
-            for p in paths {
-                let p = p
-                    .canonicalize()
-                    .with_context(|| format!("path not found: {}", p.display()))?;
-                args.push(p.to_string_lossy().into_owned());
-            }
-            service::install(
-                &home,
-                &service::Job {
-                    name: "clean",
-                    every,
-                    args,
-                },
-            )?;
+                docker: with_docker,
+                caches: !no_caches,
+                trash,
+                notify: true,
+            };
+            service::install(&home, &plan.job())?;
             if let Some(below) = alert_below {
                 parse_size(&below).map_err(anyhow::Error::msg)?;
                 service::install(

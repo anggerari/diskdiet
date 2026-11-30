@@ -217,6 +217,35 @@ pub fn has_command(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Match `text` against a pattern where `*` matches any run of characters.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !text.starts_with(first) || !text[first.len()..].ends_with(last) {
+        return false;
+    }
+    let mut rest = &text[first.len()..text.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// True when a process with exactly this name is running.
+pub fn is_running(name: &str) -> bool {
+    Command::new("pgrep")
+        .args(["-x", name])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 /// Replace the home directory prefix with `~` for display.
 pub fn pretty_path(path: &Path, home: &Path) -> String {
     match path.strip_prefix(home) {
@@ -275,6 +304,17 @@ mod tests {
         std::fs::write(home.join(".nvm/alias/default"), "lts/iron").unwrap();
         assert!(nvm_default_bin(&home).unwrap().ends_with("v23.1.0/bin"));
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob_match("postgres:*", "postgres:16"));
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("*/app:*", "ghcr.io/me/app:1"));
+        assert!(glob_match("redis:7", "redis:7"));
+        assert!(!glob_match("redis:7", "redis:7.2"));
+        assert!(!glob_match("postgres:*", "mypostgres:16"));
+        assert!(!glob_match("a*a", "a"));
     }
 
     #[test]

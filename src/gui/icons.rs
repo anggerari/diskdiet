@@ -22,7 +22,12 @@ pub enum Icon {
     ChevronRight,
     ChevronDown,
     Warning,
-    Copy,
+    /// AI section: a four-point sparkle.
+    Sparkle,
+    /// Explore view: a treemap.
+    Map,
+    /// "Never show this again".
+    EyeOff,
 }
 
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -157,20 +162,42 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![p(0.5, 0.4), p(0.5, 0.6)]);
             painter.circle_filled(p(0.5, 0.71), s * 0.04, color);
         }
-        Icon::Copy => {
+        Icon::Sparkle => {
+            closed(vec![
+                p(0.45, 0.1),
+                p(0.55, 0.4),
+                p(0.85, 0.5),
+                p(0.55, 0.6),
+                p(0.45, 0.9),
+                p(0.35, 0.6),
+                p(0.08, 0.5),
+                p(0.35, 0.4),
+            ]);
+            line(vec![p(0.8, 0.1), p(0.8, 0.28)]);
+            line(vec![p(0.71, 0.19), p(0.89, 0.19)]);
+        }
+        Icon::Map => {
             painter.rect_stroke(
-                Rect::from_min_max(p(0.32, 0.32), p(0.85, 0.85)),
+                Rect::from_min_max(p(0.12, 0.15), p(0.88, 0.85)),
                 2.0,
                 stroke,
                 egui::StrokeKind::Inside,
             );
-            line(vec![
-                p(0.2, 0.68),
-                p(0.15, 0.68),
-                p(0.15, 0.15),
-                p(0.68, 0.15),
-                p(0.68, 0.2),
-            ]);
+            line(vec![p(0.55, 0.15), p(0.55, 0.85)]);
+            line(vec![p(0.12, 0.55), p(0.55, 0.55)]);
+            line(vec![p(0.55, 0.4), p(0.88, 0.4)]);
+            line(vec![p(0.72, 0.4), p(0.72, 0.85)]);
+        }
+        Icon::EyeOff => {
+            let eye: Vec<Pos2> = (0..=16)
+                .map(|k| {
+                    let t = k as f32 / 16.0 * std::f32::consts::TAU;
+                    p(0.5 + 0.38 * t.cos(), 0.5 + 0.2 * t.sin())
+                })
+                .collect();
+            line(eye);
+            painter.circle_stroke(p(0.5, 0.5), s * 0.09, stroke);
+            line(vec![p(0.15, 0.85), p(0.85, 0.15)]);
         }
     }
 }

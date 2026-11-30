@@ -36,10 +36,17 @@ cask "diskdiet" do
         writable_base:  :appdir
   end
 
-  zap trash: [
-    "~/.config/diskdiet",
-    "~/Library/Application Support/diskdiet",
-    "~/Library/Logs/diskdiet.log",
-  ]
+  # Background jobs and the menu bar login item point into the app; remove
+  # them on a full uninstall (brew uninstall --zap).
+  zap launchctl: [
+        "dev.diskdiet.agent",
+        "dev.diskdiet.alert",
+        "dev.diskdiet.menubar",
+      ],
+      trash:     [
+        "~/.config/diskdiet",
+        "~/Library/Application Support/diskdiet",
+        "~/Library/Logs/diskdiet.log",
+      ]
 end
 RUBY

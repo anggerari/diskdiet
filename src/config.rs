@@ -36,6 +36,12 @@ pub struct Config {
     pub big_paths: Vec<String>,
     /// Desktop app: check GitHub once a day for a newer release. Default true.
     pub update_check: Option<bool>,
+    /// Docker images to never list, as name patterns (e.g. "postgres:*").
+    pub keep_docker: Vec<String>,
+    /// Background cleanup: show a notification when it freed 100 MB or more. Default true.
+    pub notify_after_clean: Option<bool>,
+    /// AI coding tools: only offer chat history older than this many days. Default 30.
+    pub ai_history_days: Option<u32>,
     /// Extra artifact rules.
     pub rules: Vec<CustomRule>,
 }
@@ -94,6 +100,16 @@ pub const TEMPLATE: &str = r#"# diskdiet config (beta)
 # Desktop app: look for a newer release once a day (reads the public
 # GitHub releases feed; nothing is downloaded or sent).
 # update_check = true
+
+# Docker images to never list (name patterns, * matches anything).
+# keep_docker = ["postgres:*"]
+
+# Background cleanup: notify when it freed 100 MB or more.
+# notify_after_clean = true
+
+# AI coding tools (Claude Code, Codex, ...): only offer chat history older
+# than this many days. History is never removed without you picking it.
+# ai_history_days = 30
 
 # Extra folders to treat as junk.
 # [[rules]]
@@ -159,7 +175,76 @@ pub fn save_defaults(home: &Path, values: &[(&str, toml::Value)]) -> Result<Path
     Ok(p)
 }
 
+/// The list keys "Never show this again" writes to.
+pub const HIDE_KEYS: &[&str] = &["protected", "skip_caches", "keep_docker"];
+
+fn edit_config(home: &Path, f: impl FnOnce(&mut toml_edit::DocumentMut) -> bool) -> Result<bool> {
+    let p = path(home);
+    let text = if p.exists() {
+        fs::read_to_string(&p)?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("invalid config {}", p.display()))?;
+    if !f(&mut doc) {
+        return Ok(false);
+    }
+    let out = doc.to_string();
+    Config::parse(&out)?;
+    fs::create_dir_all(p.parent().unwrap())?;
+    fs::write(&p, out)?;
+    Ok(true)
+}
+
+/// Add `value` to the list `key` (e.g. "protected"), keeping the rest of the
+/// file, comments included. Returns false when it was already there.
+pub fn add_to_list(home: &Path, key: &str, value: &str) -> Result<bool> {
+    edit_config(home, |doc| {
+        let item = doc
+            .entry(key)
+            .or_insert_with(|| toml_edit::value(toml_edit::Array::new()));
+        let Some(arr) = item.as_array_mut() else {
+            return false;
+        };
+        if arr.iter().any(|v| v.as_str() == Some(value)) {
+            return false;
+        }
+        arr.push(value);
+        true
+    })
+}
+
+/// Set a true/false key, keeping the rest of the file.
+pub fn set_bool(home: &Path, key: &str, value: bool) -> Result<()> {
+    edit_config(home, |doc| {
+        doc[key] = toml_edit::value(value);
+        true
+    })
+    .map(|_| ())
+}
+
+/// Remove `value` from the list `key`. Returns false when it wasn't there.
+pub fn remove_from_list(home: &Path, key: &str, value: &str) -> Result<bool> {
+    edit_config(home, |doc| {
+        let Some(arr) = doc.get_mut(key).and_then(|i| i.as_array_mut()) else {
+            return false;
+        };
+        let before = arr.len();
+        arr.retain(|v| v.as_str() != Some(value));
+        before != arr.len()
+    })
+}
+
 impl Config {
+    /// True when a Docker image named like `name` (e.g. "postgres:16") is in `keep_docker`.
+    pub fn keeps_docker(&self, name: &str) -> bool {
+        self.keep_docker
+            .iter()
+            .any(|p| crate::util::glob_match(p, name))
+    }
+
     pub fn protected_paths(&self, home: &Path) -> Vec<PathBuf> {
         self.protected
             .iter()
@@ -225,6 +310,36 @@ mod tests {
         let c = Config::load(&home).unwrap();
         assert!(c.trash);
         assert_eq!(c.paths, vec!["~/code"]);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn hide_and_unhide_keep_the_rest() {
+        let home = std::env::temp_dir().join(format!("diskdiet-hide-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let p = path(&home);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            "# my notes\ntrash = true # keep this\nprotected = [\"~/keep\"]\n",
+        )
+        .unwrap();
+        assert!(add_to_list(&home, "protected", "~/code/app/node_modules").unwrap());
+        assert!(!add_to_list(&home, "protected", "~/code/app/node_modules").unwrap());
+        assert!(add_to_list(&home, "keep_docker", "postgres:*").unwrap());
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(text.contains("# my notes") && text.contains("# keep this"));
+        let c = Config::load(&home).unwrap();
+        assert!(c.trash);
+        assert_eq!(c.protected, vec!["~/keep", "~/code/app/node_modules"]);
+        assert!(c.keeps_docker("postgres:16"));
+        assert!(!c.keeps_docker("redis:7"));
+        assert!(remove_from_list(&home, "protected", "~/keep").unwrap());
+        assert!(!remove_from_list(&home, "skip_caches", "nope").unwrap());
+        let c = Config::load(&home).unwrap();
+        assert_eq!(c.protected, vec!["~/code/app/node_modules"]);
+        assert!(fs::read_to_string(&p).unwrap().contains("# my notes"));
         fs::remove_dir_all(home).unwrap();
     }
 

@@ -5,6 +5,8 @@ pub mod bigfiles;
 pub mod config;
 pub mod docker;
 pub mod engine;
+pub mod explore;
+pub mod extras;
 pub mod git;
 pub mod scan;
 pub mod service;

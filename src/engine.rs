@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::bigfiles;
 use crate::config::Config;
 use crate::docker;
+use crate::extras::{self, Extra};
 use crate::git::{GitInfo, GitInspector};
 use crate::scan;
 use crate::targets::CacheDef;
@@ -27,6 +28,7 @@ pub enum Category {
     Cache,
     Docker,
     Big,
+    Ai,
 }
 
 impl Category {
@@ -36,6 +38,7 @@ impl Category {
             Category::Cache => "Caches",
             Category::Docker => "Docker",
             Category::Big => "Big files",
+            Category::Ai => "AI",
         }
     }
 }
@@ -57,6 +60,8 @@ pub enum What {
         kind: &'static str,
         modified: Option<SystemTime>,
     },
+    /// AI models and tools, Xcode and Android leftovers.
+    Extra(Extra),
 }
 
 pub struct Item {
@@ -73,11 +78,13 @@ pub struct AutoPolicy {
 
 impl Item {
     pub fn category(&self) -> Category {
-        match self.what {
+        match &self.what {
             What::Artifact { .. } => Category::Project,
             What::Cache { .. } => Category::Cache,
             What::Docker(_) => Category::Docker,
             What::Big { .. } => Category::Big,
+            What::Extra(e) if e.group == extras::Group::Dev => Category::Cache,
+            What::Extra(_) => Category::Ai,
         }
     }
 
@@ -92,6 +99,7 @@ impl Item {
             What::Cache { def, .. } => def.name != "Trash",
             What::Docker(o) => o.default_selected(),
             What::Big { .. } => false,
+            What::Extra(e) => e.selected,
         }
     }
 
@@ -102,6 +110,7 @@ impl Item {
             What::Cache { def, .. } => def.name != "Trash",
             What::Docker(o) => o.auto_selected(p.docker_all, p.docker_volumes),
             What::Big { .. } => false,
+            What::Extra(e) => e.auto,
         }
     }
 
@@ -111,6 +120,7 @@ impl Item {
             What::Cache { .. } => "cache".into(),
             What::Docker(o) => o.kind_label().into(),
             What::Big { kind, .. } => (*kind).into(),
+            What::Extra(e) => e.kind_label(),
         }
     }
 
@@ -119,6 +129,10 @@ impl Item {
             What::Artifact { modified, .. } | What::Big { modified, .. } => age(*modified),
             What::Docker(o) => o.age.clone(),
             What::Cache { .. } => "-".into(),
+            What::Extra(e) => match e.modified {
+                Some(t) => age(Some(t)),
+                None => "-".into(),
+            },
         }
     }
 
@@ -127,6 +141,7 @@ impl Item {
             What::Artifact { modified, .. } | What::Big { modified, .. } => {
                 Some(modified.as_ref()?.elapsed().ok()?.as_secs() / 86_400)
             }
+            What::Extra(e) => Some(e.modified?.elapsed().ok()?.as_secs() / 86_400),
             _ => None,
         }
     }
@@ -145,6 +160,7 @@ impl Item {
                     .join(", ")
             ),
             What::Docker(o) => o.label.clone(),
+            What::Extra(e) => format!("{} · {} · {}", e.tool, e.name, e.detail),
         }
     }
 
@@ -158,6 +174,7 @@ impl Item {
                 }
                 _ => None,
             },
+            What::Extra(e) => e.warn.clone(),
             _ => None,
         }
     }
@@ -168,6 +185,23 @@ impl Item {
             What::Artifact { path, .. } | What::Big { path, .. } => Some(path),
             What::Cache { paths, .. } => paths.first().map(|p| p.as_path()),
             What::Docker(_) => None,
+            What::Extra(e) => e.reveal.as_deref(),
+        }
+    }
+
+    /// Where "Never show this again" records this item: a config list key
+    /// and the value to add to it.
+    pub fn hide_entry(&self, home: &Path) -> (&'static str, String) {
+        match &self.what {
+            What::Cache { def, .. } => ("skip_caches", def.name.to_string()),
+            What::Docker(o) => ("keep_docker", o.name().to_string()),
+            What::Extra(e) => match &e.reveal {
+                Some(p) if !e.history => ("protected", pretty_path(p, home)),
+                _ => ("skip_caches", e.hide_name()),
+            },
+            What::Artifact { path, .. } | What::Big { path, .. } => {
+                ("protected", pretty_path(path, home))
+            }
         }
     }
 
@@ -226,6 +260,12 @@ pub struct Options {
     pub big_paths: Vec<PathBuf>,
     pub big_min_size: u64,
     pub git: bool,
+    /// Downloaded AI models (Ollama, Hugging Face, LM Studio, ...).
+    pub ai_models: bool,
+    /// AI coding tools: caches, old versions, old chat history.
+    pub ai_tools: bool,
+    /// Only offer chat history older than this many days.
+    pub ai_history_days: u32,
 }
 
 impl Options {
@@ -260,6 +300,9 @@ impl Options {
             },
             big_min_size: parse_size(&cfg.big_min_size, 500 * 1024 * 1024),
             git: true,
+            ai_models: true,
+            ai_tools: true,
+            ai_history_days: cfg.ai_history_days.unwrap_or(30),
         }
     }
 }
@@ -267,11 +310,14 @@ impl Options {
 pub struct Scan {
     pub items: Vec<Item>,
     pub warnings: Vec<String>,
+    /// Docker Desktop's disk file holds a lot more than Docker uses.
+    pub docker_disk: Option<docker::DiskFile>,
 }
 
 pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str) + Sync)) -> Scan {
     let mut items = Vec::new();
     let mut warnings = Vec::new();
+    let mut docker_disk = None;
 
     if opts.projects {
         let roots: Vec<PathBuf> = opts
@@ -330,14 +376,54 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
         }
     }
 
+    if opts.ai_models || opts.ai_tools || opts.caches {
+        progress("Looking for AI models and SDK leftovers…");
+        let roots: Vec<PathBuf> = if opts.projects {
+            opts.paths
+                .iter()
+                .filter_map(|p| p.canonicalize().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let found = extras::find(
+            home,
+            extras::Find {
+                models: opts.ai_models,
+                tools: opts.ai_tools,
+                dev: opts.caches,
+                history_days: opts.ai_history_days,
+                roots: &roots,
+            },
+        );
+        items.extend(
+            found
+                .into_iter()
+                .filter(|e| {
+                    !cfg.skip_caches
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&e.hide_name()))
+                })
+                .map(|e| Item {
+                    size: e.size,
+                    what: What::Extra(e),
+                }),
+        );
+    }
+
     if opts.docker {
         progress("Asking Docker…");
         if docker::available() {
+            docker_disk = docker::disk_file(home).filter(|d| d.worth_reporting());
             match docker::scan() {
-                Ok(objs) => items.extend(objs.into_iter().map(|o| Item {
-                    size: o.size,
-                    what: What::Docker(o),
-                })),
+                Ok(objs) => items.extend(
+                    objs.into_iter()
+                        .filter(|o| !(o.kind == docker::Kind::Image && cfg.keeps_docker(o.name())))
+                        .map(|o| Item {
+                            size: o.size,
+                            what: What::Docker(o),
+                        }),
+                ),
                 Err(e) => warnings.push(format!("{e:#}")),
             }
         }
@@ -363,7 +449,11 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
         !protected && (i.size >= opts.min_size || keep_small)
     });
     items.sort_by_key(|i| std::cmp::Reverse(i.size));
-    Scan { items, warnings }
+    Scan {
+        items,
+        warnings,
+        docker_disk,
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -562,6 +652,15 @@ fn delete_fs(item: &Item, ctx: &Ctx) -> Result<(), String> {
             } else {
                 freed.fetch_add(item.size, Ordering::Relaxed);
             }
+        }
+        What::Extra(e) => {
+            let mut moved = Vec::new();
+            let res = extras::delete(e, opts.trash, &mut moved);
+            ctx.remember(item, moved);
+            match res.map_err(|err| format!("{} {}: {err:#}", e.tool, e.name))? {
+                extras::Removed::Trashed => trashed.fetch_add(item.size, Ordering::Relaxed),
+                extras::Removed::Freed => freed.fetch_add(item.size, Ordering::Relaxed),
+            };
         }
         What::Docker(_) => {}
     }

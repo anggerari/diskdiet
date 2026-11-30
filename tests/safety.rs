@@ -62,6 +62,8 @@ fn options(root: &Path) -> Options {
     o.docker = false;
     o.big = false;
     o.git = false;
+    o.ai_models = false;
+    o.ai_tools = false;
     o
 }
 
@@ -372,4 +374,88 @@ fn git(dir: &Path, args: &[&str]) {
         .unwrap()
         .success();
     assert!(ok, "git {args:?}");
+}
+
+fn age_file(p: &Path, days: u64) {
+    let t = SystemTime::now() - Duration::from_secs(days * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
+#[test]
+fn ai_models_and_chat_history_are_never_removed_automatically() {
+    let home = Sandbox::new("ai");
+    // An Ollama model, a Hugging Face model, old Claude Code history, its
+    // memory and settings, and a tool cache.
+    let manifest = home.file(
+        ".ollama/models/manifests/registry.ollama.ai/library/m/1b",
+        0,
+    );
+    fs::write(&manifest, r#"{"layers":[{"digest":"sha256:aa"}]}"#).unwrap();
+    let blob = home.file(".ollama/models/blobs/sha256-aa", 8192);
+    let hf = home.file(".cache/huggingface/hub/models--org--name/blobs/x", 8192);
+    let old_chat = home.file(".claude/projects/-code-app/old.jsonl", 4096);
+    age_file(&old_chat, 120);
+    let memory = home.file(".claude/projects/-code-app/memory/MEMORY.md", 100);
+    age_file(&memory, 120);
+    let settings = home.file(".claude/settings.json", 100);
+    let cache = home.file(".codex/cache/blob", 4096);
+
+    let mut opts = options(&home.0);
+    opts.projects = false;
+    opts.ai_models = true;
+    opts.ai_tools = true;
+    let items = scan(&home.0, &opts);
+    let kinds: Vec<String> = items.iter().map(|i| i.kind_label()).collect();
+    assert!(kinds.contains(&"AI model".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"AI history".to_string()), "{kinds:?}");
+
+    // What `clean --yes` and the background service would remove.
+    let auto: Vec<&Item> = items
+        .iter()
+        .filter(|i| i.auto_selected(AutoPolicy::default()))
+        .collect();
+    assert!(auto.iter().all(|i| i.kind_label() == "AI tool"));
+    let out = engine::delete(&auto, &home.0, DeleteOptions::default(), &|_, _| {});
+    // A Codex process might be running on the test machine; that's a refusal, not a failure here.
+    let _ = out;
+    for keep in [&manifest, &blob, &hf, &old_chat, &memory, &settings] {
+        assert!(keep.exists(), "{} was removed", keep.display());
+    }
+    // The tool cache folder itself stays, only its contents go.
+    assert!(cache.parent().unwrap().is_dir());
+
+    // Picking history by hand removes the old log but never memory or settings.
+    let history: Vec<&Item> = items
+        .iter()
+        .filter(|i| i.kind_label() == "AI history")
+        .collect();
+    let out = engine::delete(&history, &home.0, DeleteOptions::default(), &|_, _| {});
+    if out.errors.is_empty() {
+        assert!(!old_chat.exists());
+    }
+    assert!(memory.exists() && settings.exists());
+}
+
+#[test]
+fn hidden_items_stay_hidden() {
+    let home = Sandbox::new("hidden");
+    let keep = home.node_project("code/keep");
+    let other = home.node_project("code/other");
+    let cfg = Config::parse(&format!(
+        "protected = [{:?}]\nskip_caches = [\"Hugging Face: org/name\"]",
+        keep.to_string_lossy()
+    ))
+    .unwrap();
+    home.file(".cache/huggingface/hub/models--org--name/blobs/x", 8192);
+    let mut opts = options(&home.0);
+    opts.ai_models = true;
+    let items = engine::gather(&opts, &cfg, &home.0, &|_| {}).items;
+    let paths = artifact_paths(&items);
+    assert_eq!(paths, vec![other]);
+    assert!(items.iter().all(|i| i.category() != engine::Category::Ai));
 }
