@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.0-beta.6](https://github.com/anggerari/diskdiet/compare/v0.1.0-beta.5...v0.1.0-beta.6) (2026-11-30)
+
+
+### Features
+
+* "Never show this again" with Settings → Hidden items and keep_docker ([ff62eb4](https://github.com/anggerari/diskdiet/commit/ff62eb4f70572a30d00e24c5e07cffe8a8389d61))
+* AI section for models and AI coding tools (caches, old versions, old chat history) ([ff62eb4](https://github.com/anggerari/diskdiet/commit/ff62eb4f70572a30d00e24c5e07cffe8a8389d61))
+* Explore view, a read-only map of what takes up space ([ff62eb4](https://github.com/anggerari/diskdiet/commit/ff62eb4f70572a30d00e24c5e07cffe8a8389d61))
+* macOS menu bar icon with free space and quick cleanup ([ff62eb4](https://github.com/anggerari/diskdiet/commit/ff62eb4f70572a30d00e24c5e07cffe8a8389d61))
+* notification after automatic cleans (--notify, notify_after_clean) ([ff62eb4](https://github.com/anggerari/diskdiet/commit/ff62eb4f70572a30d00e24c5e07cffe8a8389d61))
+* report space stuck in Docker Desktop's disk file ([ff62eb4](https://github.com/anggerari/diskdiet/commit/ff62eb4f70572a30d00e24c5e07cffe8a8389d61))
+* set up automatic cleanup from the app's Settings ([ff62eb4](https://github.com/anggerari/diskdiet/commit/ff62eb4f70572a30d00e24c5e07cffe8a8389d61))
+* Xcode and Android leftovers (simulators, emulators, system images, old SDK and Gradle versions) ([ff62eb4](https://github.com/anggerari/diskdiet/commit/ff62eb4f70572a30d00e24c5e07cffe8a8389d61))
+
 ## [0.1.0-beta.5](https://github.com/anggerari/diskdiet/compare/v0.1.0-beta.4...v0.1.0-beta.5) (2026-11-28)
 
 
