@@ -59,7 +59,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - run: cargo build --release --locked --features gui --target ${{ matrix.target }}
+      - run: cargo build --release --locked --features ${{ runner.os == 'macOS' && 'gui,menubar' || 'gui' }} --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |

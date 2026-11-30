@@ -63,7 +63,10 @@ gui: ## Run the desktop app
 gui-release: ## Build the desktop app (target/release/diskdiet-gui)
 	$(CARGO) build --release --features gui --bin diskdiet-gui
 
-app: release gui-release ## Build "dist/Disk Diet.app" with the CLI inside (macOS)
+menubar-release: ## Build the menu bar icon (macOS, target/release/diskdiet-menubar)
+	$(CARGO) build --release --features menubar --bin diskdiet-menubar
+
+app: release gui-release menubar-release ## Build "dist/Disk Diet.app" with the CLI and menu bar icon inside (macOS)
 	scripts/bundle-macos.sh target/release/diskdiet-gui dist $(VERSION)
 
 ## ---- Develop ---------------------------------------------------------------

@@ -109,13 +109,18 @@ diskdiet-gui --scan ~/code   # open and start scanning right away
 It's a single native binary of a few megabytes, with no browser engine inside. It follows your system's light or dark theme.
 
 - **A short welcome on first launch**: what "selected" and "needs a look" mean, which folders to scan, and whether to use the Trash.
-- **Everything on one screen**, grouped into Projects, Caches, Docker and Big files, with collapsible groups and counts in the sidebar.
+- **Everything on one screen**, grouped into Projects, Caches, AI, Docker and Big files, with collapsible groups and counts in the sidebar.
 - **Folder tree in Projects**: projects grouped by the folders they live in, with totals per folder, collapsible, and checkboxes that select a whole folder. Switch to a flat **List** any time.
 - **Filter pills** by ecosystem (Node, Rust, Flutter, Python…), **search** by name or path, and **sort** by size, name or last touched.
 - **Every row tells you why**: ecosystem badge, project name, full path, and status pills such as `uncommitted`, `merged worktree`, `may hold data` or `smart prune`.
 - **Storage card**: live free space, plus how much you'll have *after* cleanup as you select.
 - **Clean everything selected**, or a single item from its row. Reveal anything in Finder first.
 - **Undo**: when Trash mode is on, the "Freed …" banner has an **Undo** button (`⌘Z`) and Stats has **Put back** for the last clean. Everything goes back to where it was.
+- **Never show this again**: right-click a row (or use its eye button) to hide it from every future scan, with an **Undo** right away. **Settings → Hidden items** lists everything hidden, each with **Unhide**.
+- **Explore**: a map of what takes up space in any folder, sized by disk use, with the ten biggest listed beside it. Click a block to go inside, use the breadcrumb to go back, or reveal anything in Finder. It has no delete button on purpose: it's for finding things.
+- **Automatic cleanup in Settings**: turn it on, pick daily / weekly / monthly, how long projects must be untouched, Docker, Trash, a low-space warning and a short "freed 6.2 GB" notification after each run. No terminal needed; it sets up the same job as `diskdiet service install`.
+- **Menu bar icon** (macOS): turn on **Show in menu bar** in Settings to see free space at a glance (amber when low, red when critical). Its menu shows what's reclaimable and has **Clean safe items…** (asks first, then removes only what `--yes` would), **Open Disk Diet**, **Rescan** and **Start at login**. It rescans at most every 6 hours, and only while plugged in.
+- **Docker Desktop's disk file**: when Docker's VM file holds much more than Docker uses, the Docker view says how much is stuck and how to get it back. diskdiet never touches the file itself.
 - **Stats** (all-time space freed, with history) and **Settings** (folders via the native picker, toggles, save as defaults).
 - **Update notice**: once a day the app reads the public GitHub release list and shows a small card in the sidebar when there's a newer version. It never downloads anything. Turn it off in Settings or with `update_check = false`.
 
@@ -126,7 +131,7 @@ It's a single native binary of a few megabytes, with no browser engine inside. I
 | `⌘A` | Select / unselect everything visible |
 | `⌘⌫` | Clean up the selection |
 | `⌘Z` | Undo the clean you just did (Trash mode) |
-| `⌘1` … `⌘7` | Switch views |
+| `⌘1` … `⌘9` | Switch views |
 | `Esc` | Clear search / close dialog |
 
 ## CLI
@@ -177,6 +182,7 @@ diskdiet clean  beta
 | `--no-projects` / `--no-caches` / `--no-docker` | Skip a category |
 | `--big` | Also include big files |
 | `--no-git` | Skip git checks (faster on huge trees) |
+| `--no-ai` / `--no-ai-tools` | Skip AI models / AI coding tools |
 | `--trash` | Move to Trash instead of deleting permanently |
 | `--tui` | Full-screen picker |
 | `--wipe-caches` | Wipe caches even when a smarter prune command exists |
@@ -184,6 +190,7 @@ diskdiet clean  beta
 | `--dry-run` | Show what `--yes` would delete |
 | `--docker-all` | With `--yes`: also remove tagged images no container uses |
 | `--docker-volumes` | With `--yes`: also remove unused volumes (⚠️ may contain database data) |
+| `--notify` | Show a notification when done, if it freed 100 MB or more (the background job uses this) |
 
 ## What it finds
 
@@ -191,6 +198,8 @@ diskdiet clean  beta
 |---|---|
 | **Projects** | Node `node_modules` `.next` `.nuxt` `.output` `.svelte-kit` `.turbo` `.parcel-cache` `.angular` · Rust/Maven `target` · Gradle `build` `.gradle` · Flutter `build` `.dart_tool` · `Pods` · SwiftPM `.build` · Python `.venv` `venv` `__pycache__` `.pytest_cache` `.mypy_cache` `.ruff_cache` · Zig, Haskell, Elixir, Elm, Terraform · your own rules |
 | **Caches** | npm, Yarn, pnpm, Bun, node-gyp, Cargo, pip, uv, Go, Gradle, Maven, Composer, Xcode DerivedData, device support, simulator caches, CocoaPods, Homebrew, Playwright, Puppeteer, Electron, JetBrains, Trash |
+| **Xcode & Android** | Simulators for iOS versions you no longer have · Android emulators (with when each was last used) · system images · older build-tools, NDKs and platforms · older Gradle versions. The newest of each is always kept. |
+| **AI** | Models from Ollama, LM Studio, Hugging Face, Whisper, PyTorch, GPT4All, Jan, ComfyUI and Stable Diffusion web UI · AI coding tools: old Claude Code versions, Claude desktop / Cursor / Windsurf / Antigravity caches, opencode packages, Codex and Gemini temp files · old chat history from Claude Code and Codex |
 | **Docker** | Every image (real unique size, used or unused), stopped container, unused volume, build cache |
 | **Big files** | Installers (`.dmg` `.pkg` `.iso`), archives, videos, VM disks, app builds, iOS backups, Xcode archives |
 
@@ -210,6 +219,18 @@ A project folder only counts when its build system file sits next to it. `target
 | Unused volumes | not selected | only with `--docker-volumes` |
 | Images used by a container, running containers | not selected / not listed | never |
 | Big files | not selected | never |
+| AI models | not selected, "re-download needed" | never |
+| AI chat history (older than 30 days) | not selected | never |
+| AI tool caches, old Claude Code versions | selected | yes |
+| Anything of an app that's running | not selected, "close it first" | no |
+| Older Android build-tools / NDKs / platforms, older Gradle versions | selected | yes |
+| Android system images no emulator uses | selected | no |
+| Android emulators, system images an emulator uses | not selected | never |
+| Simulators for iOS versions you no longer have | selected | no |
+
+**AI models** are deleted with `ollama rm` when Ollama is installed. Without it, diskdiet removes the model's manifest and only the files no other model shares. **Chat history** means old session logs only. Settings, logins, `CLAUDE.md` / `AGENTS.md`, memory, skills and plugins are never listed, and sessions from the last 30 days (`ai_history_days`) are kept, so `--resume` still works.
+
+Scanning never runs Xcode's tools, because they can pop up a system "install software" prompt. Only removing simulators does, and only once Xcode's first-launch setup is done.
 
 With **smart cache cleanup** (on by default), diskdiet runs `pnpm store prune`, `brew cleanup --prune=all` and `uv cache prune` instead of wiping those caches. That way only stale entries are removed.
 
@@ -229,6 +250,9 @@ picker = "tui"                        # or "numbers"
 skip_caches = ["Maven repository"]
 big_min_size = "500MB"
 update_check = true                   # desktop app: daily "new version?" check
+keep_docker = ["postgres:*"]          # Docker images to never list
+notify_after_clean = true             # background cleanup: "freed 6.2 GB" notification
+ai_history_days = 30                  # AI chat history older than this is offered
 
 [[rules]]                             # your own junk folders
 dir = "dist"
@@ -243,6 +267,7 @@ diskdiet service install ~/code --alert-below 20GB
 #  weekly: clean projects untouched for 14d + caches
 #  hourly: desktop notification if free space drops below 20 GB
 diskdiet service install ~/code --every 3d --older-than 30d --with-docker --trash
+# Or set it up in the app: Settings → Automatic cleanup
 diskdiet service status
 diskdiet service uninstall
 ```
