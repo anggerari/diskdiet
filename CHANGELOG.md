@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-beta.7](https://github.com/anggerari/diskdiet/compare/v0.1.0-beta.6...v0.1.0-beta.7) (2026-12-01)
+
+
+### Features
+
+* duplicates, apps, personal files, forecast, reports, watch, Linux tray and a reworked app ([#21](https://github.com/anggerari/diskdiet/issues/21)) ([97b509e](https://github.com/anggerari/diskdiet/commit/97b509e7ab2eeb9285f4de4ef9681841bed67d6e))
+
 ## [0.1.0-beta.6](https://github.com/anggerari/diskdiet/compare/v0.1.0-beta.5...v0.1.0-beta.6) (2026-11-30)
 
 
