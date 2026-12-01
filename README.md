@@ -109,19 +109,27 @@ diskdiet-gui --scan ~/code   # open and start scanning right away
 It's a single native binary of a few megabytes, with no browser engine inside. It follows your system's light or dark theme.
 
 - **A short welcome on first launch**: what "selected" and "needs a look" mean, which folders to scan, and whether to use the Trash.
-- **Everything on one screen**, grouped into Projects, Caches, AI, Docker and Big files, with collapsible groups and counts in the sidebar.
+- **Everything on one screen**, grouped into Projects, Caches, AI, Docker and Big files, with collapsible groups and counts in the sidebar. A bar on top splits your disk by what can be cleaned, with a one-line forecast ("at this rate you'll be below 20 GB in about 2 weeks").
+- **Find** more space in its own sections, each turned on with one click and never selected for you:
+  - **Duplicates**: identical files in Downloads, Desktop, Documents, Pictures and Movies, compared by content. The newest copy is kept; right-click a copy to **Keep this copy instead**.
+  - **Apps**: apps you haven't opened in 90 days (with their support files), and what deleted apps left in `~/Library`.
+  - **Personal**: iPhone/iPad backups with device name and date, Mail and Messages attachments (shown only), and Time Machine local snapshots, which macOS can thin. If macOS protects these, a card takes you to **Full Disk Access**.
 - **Folder tree in Projects**: projects grouped by the folders they live in, with totals per folder, collapsible, and checkboxes that select a whole folder. Switch to a flat **List** any time.
 - **Filter pills** by ecosystem (Node, Rust, Flutter, Python…), **search** by name or path, and **sort** by size, name or last touched.
 - **Every row tells you why**: ecosystem badge, project name, full path, and status pills such as `uncommitted`, `merged worktree`, `may hold data` or `smart prune`.
 - **Storage card**: live free space, plus how much you'll have *after* cleanup as you select.
 - **Clean everything selected**, or a single item from its row. Reveal anything in Finder first.
 - **Undo**: when Trash mode is on, the "Freed …" banner has an **Undo** button (`⌘Z`) and Stats has **Put back** for the last clean. Everything goes back to where it was.
-- **Never show this again**: right-click a row (or use its eye button) to hide it from every future scan, with an **Undo** right away. **Settings → Hidden items** lists everything hidden, each with **Unhide**.
-- **Explore**: a map of what takes up space in any folder, sized by disk use, with the ten biggest listed beside it. Click a block to go inside, use the breadcrumb to go back, or reveal anything in Finder. It has no delete button on purpose: it's for finding things.
+- **Never show this again**: right-click a row (or use its eye button) to hide it from every future scan, with an **Undo** right away. **Settings → Hidden** lists everything hidden, each with **Unhide**.
+- **Per-project rules**: right-click a project to **Always keep node_modules in this project**, or to clean it only once it's been untouched for 3, 7, 14 or 30 days. **Settings → Rules** lists them.
+- **Explore**: a map of what takes up space in any folder, sized by disk use, with the ten biggest listed beside it. Click a block to go inside, use the breadcrumb to go back, or reveal anything in Finder. Right-click a folder to never clean anything in it. It has no delete button on purpose: it's for finding things.
 - **Automatic cleanup in Settings**: turn it on, pick daily / weekly / monthly, how long projects must be untouched, Docker, Trash, a low-space warning and a short "freed 6.2 GB" notification after each run. No terminal needed; it sets up the same job as `diskdiet service install`.
-- **Menu bar icon** (macOS): turn on **Show in menu bar** in Settings to see free space at a glance (amber when low, red when critical). Its menu shows what's reclaimable and has **Clean safe items…** (asks first, then removes only what `--yes` would), **Open Disk Diet**, **Rescan** and **Start at login**. It rescans at most every 6 hours, and only while plugged in.
+- **Menu bar icon** (macOS) and **tray icon** (Linux): turn on **Show in menu bar** in Settings to see free space at a glance (amber when low, red when critical) and where it's heading. Its menu shows what's reclaimable and has **Clean safe items…** (asks first, then removes only what `--yes` would), **Open Disk Diet**, **Rescan** and **Start at login**. It rescans at most every 6 hours, only while plugged in, and runs the scan as a separate `diskdiet` process so the icon itself stays small. On GNOME, tray icons need the AppIndicator extension.
 - **Docker Desktop's disk file**: when Docker's VM file holds much more than Docker uses, the Docker view says how much is stuck and how to get it back. diskdiet never touches the file itself.
-- **Stats** (all-time space freed, with history) and **Settings** (folders via the native picker, toggles, save as defaults).
+- **Stats**: free space over the last 30 days with the trend drawn ahead, what grew most this week, and all-time space freed with history.
+- **Report**: save the scan as an HTML or Markdown page to share or keep (**Export…** at the top of any list). Your home folder is always written as `~`, and **Hide folder names** replaces the rest with `folder-1`, `folder-2`…
+- **Notifications you can click**: "Disk Diet freed 6.2 GB" opens the app on Stats.
+- **Settings** in tabs: General, What to scan, Automatic, Rules and Hidden.
 - **Update notice**: once a day the app reads the public GitHub release list and shows a small card in the sidebar when there's a newer version. It never downloads anything. Turn it off in Settings or with `update_check = false`.
 
 | Shortcut | Action |
@@ -147,7 +155,12 @@ diskdiet undo --list                    # recent cleans you can still undo
 diskdiet big                            # big files in Downloads, Desktop, Documents, Movies
 diskdiet docker                         # pick Docker images / containers / volumes
 diskdiet docker --prune --docker-all    # bulk prune, like docker system prune -a
-diskdiet stats                          # how much you've freed so far
+diskdiet dupes                          # identical files: keep one, pick the copies to remove
+diskdiet dupes --list                   # just list them
+diskdiet scan ~ --apps --personal       # also unused apps, leftovers, backups, Mail, snapshots
+diskdiet report ~/code -o report.html   # share a scan (add --anonymize to hide folder names)
+diskdiet watch                          # live free space and which folders are growing
+diskdiet stats                          # how much you've freed, and the free-space trend
 diskdiet scan ~ --json | jq '.reclaimable'
 ```
 
@@ -183,6 +196,7 @@ diskdiet clean  beta
 | `--big` | Also include big files |
 | `--no-git` | Skip git checks (faster on huge trees) |
 | `--no-ai` / `--no-ai-tools` | Skip AI models / AI coding tools |
+| `--apps` / `--dupes` / `--personal` | Also look at unused apps and leftovers / duplicate files / backups, Mail, Messages and snapshots |
 | `--trash` | Move to Trash instead of deleting permanently |
 | `--tui` | Full-screen picker |
 | `--wipe-caches` | Wipe caches even when a smarter prune command exists |
@@ -197,11 +211,17 @@ diskdiet clean  beta
 | Category | What |
 |---|---|
 | **Projects** | Node `node_modules` `.next` `.nuxt` `.output` `.svelte-kit` `.turbo` `.parcel-cache` `.angular` · Rust/Maven `target` · Gradle `build` `.gradle` · Flutter `build` `.dart_tool` · `Pods` · SwiftPM `.build` · Python `.venv` `venv` `__pycache__` `.pytest_cache` `.mypy_cache` `.ruff_cache` · Zig, Haskell, Elixir, Elm, Terraform · your own rules |
-| **Caches** | npm, Yarn, pnpm, Bun, node-gyp, Cargo, pip, uv, Go, Gradle, Maven, Composer, Xcode DerivedData, device support, simulator caches, CocoaPods, Homebrew, Playwright, Puppeteer, Electron, JetBrains, Trash |
-| **Xcode & Android** | Simulators for iOS versions you no longer have · Android emulators (with when each was last used) · system images · older build-tools, NDKs and platforms · older Gradle versions. The newest of each is always kept. |
-| **AI** | Models from Ollama, LM Studio, Hugging Face, Whisper, PyTorch, GPT4All, Jan, ComfyUI and Stable Diffusion web UI · AI coding tools: old Claude Code versions, Claude desktop / Cursor / Windsurf / Antigravity caches, opencode packages, Codex and Gemini temp files · old chat history from Claude Code and Codex |
+| **Caches** | npm, Yarn, pnpm, Bun, node-gyp, Cargo, pip, uv, Go, Gradle, Maven, Composer, Xcode DerivedData, simulator caches, CocoaPods, Homebrew, Playwright, Puppeteer, Electron, JetBrains, Trash |
+| **Homebrew** | Old versions of each formula and cask (`brew cleanup`), and dependencies nothing installed needs anymore (`brew autoremove`) |
+| **Xcode & Android** | Xcode device support for older iOS, watchOS and tvOS versions · simulators for iOS versions you no longer have · Android emulators (with when each was last used) · system images · older build-tools, NDKs and platforms · older Gradle versions. The newest of each is always kept. |
+| **AI** | Models from Ollama, LM Studio, Hugging Face, Whisper, PyTorch, GPT4All, Jan, ComfyUI and Stable Diffusion web UI · AI coding tools: old Claude Code versions, Claude desktop / Cursor / Windsurf / Antigravity caches, opencode packages, Codex and Gemini temp files · old chat history from Claude Code and Codex, and opencode's old session files |
+| **Git** | Worktrees whose branch is already merged and has nothing uncommitted · merged branches (`git branch -d`) |
 | **Docker** | Every image (real unique size, used or unused), stopped container, unused volume, build cache |
 | **Big files** | Installers (`.dmg` `.pkg` `.iso`), archives, videos, VM disks, app builds, iOS backups, Xcode archives |
+| **Duplicates** | Identical files of 1 MB or more in Downloads, Desktop, Documents, Pictures and Movies (same size, same start and end, then the same full hash). Hard links count once; app bundles and photo libraries are never looked inside. |
+| **Apps** (macOS) | Apps not opened in 90 days (`unused_apps_days`), with their support files · caches, preferences and support folders of apps that are no longer installed |
+| **Personal** (macOS) | iPhone/iPad backups · Mail attachments and Mail Downloads · Messages attachments · Time Machine local snapshots |
+| **Linux** | Flatpak app caches and unused runtimes · old Snap revisions and old kernels (shown with the `sudo` command to run) |
 
 A project folder only counts when its build system file sits next to it. `target/` needs `Cargo.toml` or `pom.xml`, `build/` needs Gradle or Flutter files, and so on. A hand-made folder that happens to be called `build` is left alone.
 
@@ -227,10 +247,18 @@ A project folder only counts when its build system file sits next to it. `target
 | Android system images no emulator uses | selected | no |
 | Android emulators, system images an emulator uses | not selected | never |
 | Simulators for iOS versions you no longer have | selected | no |
+| Older Xcode device support | selected | yes |
+| Old Homebrew versions | selected | no |
+| Unused Homebrew dependencies | not selected | never |
+| Merged git worktrees and branches | not selected | never |
+| Duplicates (one copy always stays) | not selected | never |
+| Unused apps, leftovers of deleted apps | not selected | never |
+| iOS backups, Mail Downloads, Time Machine snapshots | not selected | never |
+| Mail and Messages attachments, old Snap revisions, old kernels | shown only | never |
 
 **AI models** are deleted with `ollama rm` when Ollama is installed. Without it, diskdiet removes the model's manifest and only the files no other model shares. **Chat history** means old session logs only. Settings, logins, `CLAUDE.md` / `AGENTS.md`, memory, skills and plugins are never listed, and sessions from the last 30 days (`ai_history_days`) are kept, so `--resume` still works.
 
-Scanning never runs Xcode's tools, because they can pop up a system "install software" prompt. Only removing simulators does, and only once Xcode's first-launch setup is done.
+Scanning never runs Xcode's tools, because they can pop up a system "install software" prompt. Only removing simulators does, and only once Xcode's first-launch setup is done. It never looks inside other apps' sandboxes (`~/Library/Containers`) either, since macOS would ask for permission. Mail, Messages and device backups are only read when you open **Personal**; without Full Disk Access, macOS just says no and Disk Diet tells you how to allow it.
 
 With **smart cache cleanup** (on by default), diskdiet runs `pnpm store prune`, `brew cleanup --prune=all` and `uv cache prune` instead of wiping those caches. That way only stale entries are removed.
 
@@ -253,11 +281,18 @@ update_check = true                   # desktop app: daily "new version?" check
 keep_docker = ["postgres:*"]          # Docker images to never list
 notify_after_clean = true             # background cleanup: "freed 6.2 GB" notification
 ai_history_days = 30                  # AI chat history older than this is offered
+unused_apps_days = 90                 # apps not opened this long count as unused
+dupes_min_size = "1MB"                # duplicates: smallest file worth it
 
 [[rules]]                             # your own junk folders
 dir = "dist"
 markers = ["vite.config.ts"]
 kind = "Vite"
+
+[[project]]                           # per-project rules (also set by right-clicking in the app)
+path = "~/code/client-app"            # a project, a folder of projects, or a pattern with *
+keep = ["node_modules"]               # never offer these here
+older_than = "3d"                     # only once the project is untouched this long
 ```
 
 ## Background service

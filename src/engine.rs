@@ -29,6 +29,9 @@ pub enum Category {
     Docker,
     Big,
     Ai,
+    Dupes,
+    Apps,
+    Personal,
 }
 
 impl Category {
@@ -39,10 +42,14 @@ impl Category {
             Category::Docker => "Docker",
             Category::Big => "Big files",
             Category::Ai => "AI",
+            Category::Dupes => "Duplicates",
+            Category::Apps => "Apps",
+            Category::Personal => "Personal",
         }
     }
 }
 
+#[derive(Clone)]
 pub enum What {
     Artifact {
         path: PathBuf,
@@ -64,6 +71,7 @@ pub enum What {
     Extra(Extra),
 }
 
+#[derive(Clone)]
 pub struct Item {
     pub what: What,
     pub size: u64,
@@ -83,8 +91,14 @@ impl Item {
             What::Cache { .. } => Category::Cache,
             What::Docker(_) => Category::Docker,
             What::Big { .. } => Category::Big,
-            What::Extra(e) if e.group == extras::Group::Dev => Category::Cache,
-            What::Extra(_) => Category::Ai,
+            What::Extra(e) => match e.group {
+                extras::Group::Dev => Category::Cache,
+                extras::Group::Git => Category::Project,
+                extras::Group::Dupe => Category::Dupes,
+                extras::Group::App => Category::Apps,
+                extras::Group::Personal => Category::Personal,
+                extras::Group::Model | extras::Group::Tool => Category::Ai,
+            },
         }
     }
 
@@ -99,7 +113,7 @@ impl Item {
             What::Cache { def, .. } => def.name != "Trash",
             What::Docker(o) => o.default_selected(),
             What::Big { .. } => false,
-            What::Extra(e) => e.selected,
+            What::Extra(e) => e.selected && !e.report_only(),
         }
     }
 
@@ -110,7 +124,7 @@ impl Item {
             What::Cache { def, .. } => def.name != "Trash",
             What::Docker(o) => o.auto_selected(p.docker_all, p.docker_volumes),
             What::Big { .. } => false,
-            What::Extra(e) => e.auto,
+            What::Extra(e) => e.auto && !e.report_only(),
         }
     }
 
@@ -196,7 +210,9 @@ impl Item {
             What::Cache { def, .. } => ("skip_caches", def.name.to_string()),
             What::Docker(o) => ("keep_docker", o.name().to_string()),
             What::Extra(e) => match &e.reveal {
-                Some(p) if !e.history => ("protected", pretty_path(p, home)),
+                Some(p) if !e.history && e.tool != "Leftovers" && e.group != extras::Group::Git => {
+                    ("protected", pretty_path(p, home))
+                }
                 _ => ("skip_caches", e.hide_name()),
             },
             What::Artifact { path, .. } | What::Big { path, .. } => {
@@ -266,6 +282,15 @@ pub struct Options {
     pub ai_tools: bool,
     /// Only offer chat history older than this many days.
     pub ai_history_days: u32,
+    /// Identical files in `dupes_paths`.
+    pub dupes: bool,
+    pub dupes_paths: Vec<PathBuf>,
+    pub dupes_min_size: u64,
+    /// Unused apps and leftovers of deleted apps.
+    pub apps: bool,
+    pub unused_apps_days: u32,
+    /// iOS backups, Mail, Messages, Time Machine snapshots.
+    pub personal: bool,
 }
 
 impl Options {
@@ -303,6 +328,22 @@ impl Options {
             ai_models: true,
             ai_tools: true,
             ai_history_days: cfg.ai_history_days.unwrap_or(30),
+            dupes: false,
+            dupes_paths: if cfg.dupes_paths.is_empty() {
+                crate::dupes::DEFAULT_PATHS
+                    .iter()
+                    .map(|p| home.join(p))
+                    .collect()
+            } else {
+                cfg.dupes_paths
+                    .iter()
+                    .map(|p| expand_tilde(p, home))
+                    .collect()
+            },
+            dupes_min_size: parse_size(&cfg.dupes_min_size, crate::dupes::DEFAULT_MIN),
+            apps: false,
+            unused_apps_days: cfg.unused_apps_days.unwrap_or(90),
+            personal: false,
         }
     }
 }
@@ -312,12 +353,24 @@ pub struct Scan {
     pub warnings: Vec<String>,
     /// Docker Desktop's disk file holds a lot more than Docker uses.
     pub docker_disk: Option<docker::DiskFile>,
+    /// Some personal folders couldn't be read without Full Disk Access.
+    pub needs_access: bool,
+}
+
+/// Hidden with "Never show this again" (by row name or by tool).
+fn skipped(cfg: &Config, e: &Extra) -> bool {
+    let name = e.hide_name();
+    cfg.skip_caches
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(&name) || s.eq_ignore_ascii_case(e.tool))
 }
 
 pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str) + Sync)) -> Scan {
     let mut items = Vec::new();
     let mut warnings = Vec::new();
     let mut docker_disk = None;
+    let mut needs_access = false;
+    let mut extra: Vec<Extra> = Vec::new();
 
     if opts.projects {
         let roots: Vec<PathBuf> = opts
@@ -337,7 +390,21 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
         let measured: Vec<Item> = scan::measure(found)
             .into_par_iter()
             .filter(|a| {
-                opts.older_than.is_none_or(|min_age| {
+                let rule = a.path.parent().and_then(|p| cfg.project_rule(p, home));
+                if let Some(r) = rule {
+                    let dir = a.path.file_name().unwrap_or_default().to_string_lossy();
+                    if r.keep
+                        .iter()
+                        .any(|k| *k == dir || k.eq_ignore_ascii_case(&a.kind))
+                    {
+                        return false;
+                    }
+                }
+                let min_age = rule
+                    .and_then(|r| r.older_than.as_deref())
+                    .and_then(|s| crate::util::parse_duration(s).ok())
+                    .or(opts.older_than);
+                min_age.is_none_or(|min_age| {
                     a.last_modified
                         .and_then(|t| t.elapsed().ok())
                         .is_some_and(|e| e >= min_age)
@@ -396,20 +463,53 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
                 roots: &roots,
             },
         );
-        items.extend(
-            found
-                .into_iter()
-                .filter(|e| {
-                    !cfg.skip_caches
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(&e.hide_name()))
-                })
-                .map(|e| Item {
-                    size: e.size,
-                    what: What::Extra(e),
-                }),
-        );
+        extra.extend(found);
     }
+
+    if opts.caches {
+        progress("Asking Homebrew…");
+        extra.extend(crate::system::homebrew());
+        extra.extend(crate::system::linux(home));
+    }
+
+    if opts.projects && opts.git {
+        progress("Looking for merged git worktrees…");
+        let roots: Vec<PathBuf> = opts
+            .paths
+            .iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .collect();
+        extra.extend(crate::gitclean::find(&roots, home));
+    }
+
+    if opts.apps {
+        progress("Looking at your apps…");
+        extra.extend(crate::apps::unused(home, opts.unused_apps_days));
+        extra.extend(crate::apps::leftovers(home));
+    }
+
+    if opts.dupes {
+        progress("Looking for duplicate files…");
+        let sets = crate::dupes::find(&opts.dupes_paths, opts.dupes_min_size);
+        extra.extend(crate::dupes::rows(&sets, home));
+    }
+
+    if opts.personal {
+        progress("Looking at backups, Mail and Messages…");
+        let p = crate::personal::find(home);
+        needs_access = p.needs_access;
+        extra.extend(p.items);
+    }
+
+    items.extend(
+        extra
+            .into_iter()
+            .filter(|e| !skipped(cfg, e))
+            .map(|e| Item {
+                size: e.size,
+                what: What::Extra(e),
+            }),
+    );
 
     if opts.docker {
         progress("Asking Docker…");
@@ -445,7 +545,9 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
         let protected = i.reveal_path().is_some_and(|p| cfg.is_protected(p, home));
         // Stopped containers are tiny but block image removal, so always show them.
         let keep_small = matches!(&i.what, What::Docker(o) if o.kind == docker::Kind::Container)
-            || i.category() == Category::Big;
+            || i.category() == Category::Big
+            // Size unknown (snapshots) or tiny but worth knowing (merged branches).
+            || matches!(&i.what, What::Extra(e) if e.size == 0);
         !protected && (i.size >= opts.min_size || keep_small)
     });
     items.sort_by_key(|i| std::cmp::Reverse(i.size));
@@ -453,6 +555,7 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
         items,
         warnings,
         docker_disk,
+        needs_access,
     }
 }
 
@@ -655,11 +758,19 @@ fn delete_fs(item: &Item, ctx: &Ctx) -> Result<(), String> {
         }
         What::Extra(e) => {
             let mut moved = Vec::new();
+            // Size unknown up front (Time Machine snapshots): measure the disk.
+            let before = (item.size == 0)
+                .then(|| crate::util::free_space(home))
+                .flatten();
             let res = extras::delete(e, opts.trash, &mut moved);
             ctx.remember(item, moved);
+            let size = match before {
+                Some(b) => crate::util::free_space(home).unwrap_or(b).saturating_sub(b),
+                None => item.size,
+            };
             match res.map_err(|err| format!("{} {}: {err:#}", e.tool, e.name))? {
-                extras::Removed::Trashed => trashed.fetch_add(item.size, Ordering::Relaxed),
-                extras::Removed::Freed => freed.fetch_add(item.size, Ordering::Relaxed),
+                extras::Removed::Trashed => trashed.fetch_add(size, Ordering::Relaxed),
+                extras::Removed::Freed => freed.fetch_add(size, Ordering::Relaxed),
             };
         }
         What::Docker(_) => {}

@@ -33,7 +33,7 @@ impl GitInfo {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -45,7 +45,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn git_ok(dir: &Path, args: &[&str]) -> bool {
+pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> bool {
     Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -55,7 +55,7 @@ fn git_ok(dir: &Path, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn default_branch(root: &Path) -> Option<String> {
+pub(crate) fn default_branch(root: &Path) -> Option<String> {
     if let Some(b) = git(
         root,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],

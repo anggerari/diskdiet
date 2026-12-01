@@ -78,6 +78,7 @@ pub enum Tier {
     InUse,
 }
 
+#[derive(Clone, Debug)]
 pub struct Obj {
     pub kind: Kind,
     pub tier: Tier,

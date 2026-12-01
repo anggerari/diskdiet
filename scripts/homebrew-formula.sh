@@ -35,6 +35,7 @@ class Diskdiet < Formula
   def install
     bin.install "diskdiet"
     bin.install "diskdiet-gui"
+    bin.install "diskdiet-menubar" if File.exist?("diskdiet-menubar")
   end
 
   test do

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a Debian/Ubuntu package with the CLI, the desktop app, a menu entry
+# Build a Debian/Ubuntu package with the CLI, the desktop app, the tray icon, a menu entry
 # and the icon.
 # usage: scripts/package-deb.sh <dir with diskdiet + diskdiet-gui> <out-dir> <version> [arch]
 set -eu
@@ -17,6 +17,10 @@ mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" \
   "$PKG/usr/share/icons/hicolor/256x256/apps" "$PKG/usr/share/icons/hicolor/1024x1024/apps" \
   "$PKG/usr/share/doc/diskdiet"
 install -m 755 "$BIN/diskdiet" "$BIN/diskdiet-gui" "$PKG/usr/bin/"
+# The tray icon, when it was built (--features menubar).
+if [ -f "$BIN/diskdiet-menubar" ]; then
+  install -m 755 "$BIN/diskdiet-menubar" "$PKG/usr/bin/"
+fi
 install -m 644 "$ROOT/assets/icon-256.png" "$PKG/usr/share/icons/hicolor/256x256/apps/diskdiet.png"
 install -m 644 "$ROOT/assets/icon-1024.png" "$PKG/usr/share/icons/hicolor/1024x1024/apps/diskdiet.png"
 install -m 644 "$ROOT/README.md" "$PKG/usr/share/doc/diskdiet/README.md"

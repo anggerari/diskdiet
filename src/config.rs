@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::util::expand_tilde;
 
@@ -42,8 +42,39 @@ pub struct Config {
     pub notify_after_clean: Option<bool>,
     /// AI coding tools: only offer chat history older than this many days. Default 30.
     pub ai_history_days: Option<u32>,
+    /// Apps not opened for this many days count as unused. Default 90.
+    pub unused_apps_days: Option<u32>,
+    /// Minimum size for duplicate files (e.g. "1MB").
+    pub dupes_min_size: Option<String>,
+    /// Folders searched for duplicate files.
+    pub dupes_paths: Vec<String>,
     /// Extra artifact rules.
     pub rules: Vec<CustomRule>,
+    /// Per-project rules.
+    pub project: Vec<ProjectRule>,
+}
+
+/// Rules for one project, or every project under a folder.
+#[derive(Deserialize, Serialize, Default, Debug, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectRule {
+    /// A project folder, a folder of projects, or a pattern with `*`.
+    pub path: String,
+    /// Artifact folder names to never offer here, e.g. ["node_modules"].
+    pub keep: Vec<String>,
+    /// Only offer artifacts once the project is untouched this long (e.g. "3d").
+    pub older_than: Option<String>,
+}
+
+impl ProjectRule {
+    pub fn matches(&self, project: &Path, home: &Path) -> bool {
+        let rule = expand_tilde(&self.path, home);
+        if self.path.contains('*') {
+            crate::util::glob_match(&rule.to_string_lossy(), &project.to_string_lossy())
+        } else {
+            project.starts_with(&rule)
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -110,6 +141,19 @@ pub const TEMPLATE: &str = r#"# diskdiet config (beta)
 # AI coding tools (Claude Code, Codex, ...): only offer chat history older
 # than this many days. History is never removed without you picking it.
 # ai_history_days = 30
+
+# Apps not opened for this many days are listed as unused.
+# unused_apps_days = 90
+
+# Duplicate files: where to look and the smallest file worth it.
+# dupes_paths = ["~/Downloads", "~/Desktop", "~/Documents", "~/Pictures", "~/Movies"]
+# dupes_min_size = "1MB"
+
+# Per-project rules. `path` is a project, a folder of projects, or a pattern.
+# [[project]]
+# path = "~/code/client-app"
+# keep = ["node_modules"]   # never offer these here
+# older_than = "3d"         # only once the project is untouched this long
 
 # Extra folders to treat as junk.
 # [[rules]]
@@ -237,7 +281,72 @@ pub fn remove_from_list(home: &Path, key: &str, value: &str) -> Result<bool> {
     })
 }
 
+/// Add to (or create) the `[[project]]` rule for `path`: never offer
+/// `keep` there, and/or only after `older_than`. Comments are kept.
+pub fn add_project_rule(
+    home: &Path,
+    path: &str,
+    keep: Option<&str>,
+    older_than: Option<&str>,
+) -> Result<()> {
+    edit_config(home, |doc| {
+        let arr = doc
+            .entry("project")
+            .or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()));
+        let Some(arr) = arr.as_array_of_tables_mut() else {
+            return false;
+        };
+        let idx = arr
+            .iter()
+            .position(|t| t.get("path").and_then(|v| v.as_str()) == Some(path));
+        let t = match idx {
+            Some(i) => arr.get_mut(i).unwrap(),
+            None => {
+                let mut t = toml_edit::Table::new();
+                t["path"] = toml_edit::value(path);
+                arr.push(t);
+                arr.get_mut(arr.len() - 1).unwrap()
+            }
+        };
+        if let Some(k) = keep {
+            let list = t
+                .entry("keep")
+                .or_insert_with(|| toml_edit::value(toml_edit::Array::new()));
+            if let Some(a) = list.as_array_mut() {
+                if !a.iter().any(|v| v.as_str() == Some(k)) {
+                    a.push(k);
+                }
+            }
+        }
+        if let Some(o) = older_than {
+            t["older_than"] = toml_edit::value(o);
+        }
+        true
+    })
+    .map(|_| ())
+}
+
+/// Remove the `[[project]]` rule for `path`.
+pub fn remove_project_rule(home: &Path, path: &str) -> Result<bool> {
+    edit_config(home, |doc| {
+        let Some(arr) = doc
+            .get_mut("project")
+            .and_then(|i| i.as_array_of_tables_mut())
+        else {
+            return false;
+        };
+        let before = arr.len();
+        arr.retain(|t| t.get("path").and_then(|v| v.as_str()) != Some(path));
+        before != arr.len()
+    })
+}
+
 impl Config {
+    /// The first per-project rule for `project`.
+    pub fn project_rule(&self, project: &Path, home: &Path) -> Option<&ProjectRule> {
+        self.project.iter().find(|r| r.matches(project, home))
+    }
+
     /// True when a Docker image named like `name` (e.g. "postgres:16") is in `keep_docker`.
     pub fn keeps_docker(&self, name: &str) -> bool {
         self.keep_docker
@@ -340,6 +449,32 @@ mod tests {
         let c = Config::load(&home).unwrap();
         assert_eq!(c.protected, vec!["~/code/app/node_modules"]);
         assert!(fs::read_to_string(&p).unwrap().contains("# my notes"));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn project_rules() {
+        let home = std::env::temp_dir().join(format!("diskdiet-prules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let p = path(&home);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "# mine\ntrash = true\n").unwrap();
+        add_project_rule(&home, "~/code/app", Some("node_modules"), None).unwrap();
+        add_project_rule(&home, "~/code/app", Some("node_modules"), Some("3d")).unwrap();
+        add_project_rule(&home, "~/code/client-*", None, Some("1d")).unwrap();
+        let c = Config::load(&home).unwrap();
+        assert_eq!(c.project.len(), 2);
+        assert_eq!(c.project[0].keep, vec!["node_modules"]);
+        assert_eq!(c.project[0].older_than.as_deref(), Some("3d"));
+        let h = Path::new("/home/u");
+        assert!(c.project[0].matches(Path::new("/home/u/code/app"), h));
+        assert!(c.project[0].matches(Path::new("/home/u/code/app/web"), h));
+        assert!(!c.project[0].matches(Path::new("/home/u/code/apple"), h));
+        assert!(c.project[1].matches(Path::new("/home/u/code/client-x"), h));
+        assert!(fs::read_to_string(&p).unwrap().contains("# mine"));
+        assert!(remove_project_rule(&home, "~/code/app").unwrap());
+        assert_eq!(Config::load(&home).unwrap().project.len(), 1);
         fs::remove_dir_all(home).unwrap();
     }
 

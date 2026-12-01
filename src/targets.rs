@@ -182,11 +182,6 @@ pub const CACHES: &[CacheDef] = &[
         smart: None,
     },
     CacheDef {
-        name: "Xcode device support",
-        paths: &["Library/Developer/Xcode/iOS DeviceSupport"],
-        smart: None,
-    },
-    CacheDef {
         name: "Simulator caches",
         paths: &["Library/Developer/CoreSimulator/Caches"],
         smart: None,

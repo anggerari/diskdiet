@@ -46,4 +46,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# Ad-hoc signature: gives the app a stable identity, which macOS needs to
+# let it show clickable notifications. (Not a Developer ID signature.)
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "warning: codesign failed" >&2
+fi
 echo "Created $APP"

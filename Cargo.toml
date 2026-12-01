@@ -13,7 +13,7 @@ categories = ["command-line-utilities", "filesystem"]
 default = []
 # The desktop app. Build with `cargo build --release --features gui`.
 gui = ["dep:eframe", "dep:egui_extras"]
-# The macOS menu bar icon. Build with `cargo build --release --features menubar`.
+# The menu bar icon (macOS) / tray icon (Linux). Build with `cargo build --release --features menubar`.
 menubar = ["dep:tray-icon", "dep:winit"]
 
 [[bin]]
@@ -46,13 +46,21 @@ trash = "5"
 eframe = { version = "0.37", optional = true }
 egui_extras = { version = "0.37", optional = true }
 toml_edit = "0.25"
+blake3 = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already pulled in by `trash`; used directly to learn where trashed items land
 # so a clean can be undone.
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSDictionary", "NSError", "NSFileManager", "NSObject", "NSString", "NSURL"] }
+objc2 = "0.6"
+block2 = "0.6"
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 tray-icon = { version = "0.27", optional = true }
 winit = { version = "0.30", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The tray icon over D-Bus (StatusNotifierItem): no GTK needed.
+tray-icon = { version = "0.27", optional = true, default-features = false, features = ["ksni"] }
 
 [profile.release]
 lto = true

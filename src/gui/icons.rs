@@ -28,6 +28,14 @@ pub enum Icon {
     Map,
     /// "Never show this again".
     EyeOff,
+    /// Duplicates: two overlapping pages.
+    Copy,
+    /// Apps: a rounded app tile.
+    App,
+    /// Personal: a person.
+    Person,
+    /// Report: a page with lines.
+    Report,
 }
 
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -198,6 +206,46 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(eye);
             painter.circle_stroke(p(0.5, 0.5), s * 0.09, stroke);
             line(vec![p(0.15, 0.85), p(0.85, 0.15)]);
+        }
+        Icon::Copy => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.32, 0.32), p(0.88, 0.88)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            line(vec![
+                p(0.68, 0.22),
+                p(0.68, 0.12),
+                p(0.12, 0.12),
+                p(0.12, 0.68),
+                p(0.22, 0.68),
+            ]);
+        }
+        Icon::App => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.12, 0.12), p(0.88, 0.88)),
+                s * 0.2,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_stroke(p(0.5, 0.5), s * 0.16, stroke);
+        }
+        Icon::Person => {
+            painter.circle_stroke(p(0.5, 0.32), s * 0.17, stroke);
+            let arc: Vec<Pos2> = (0..=12)
+                .map(|k| {
+                    let t = std::f32::consts::PI * (1.0 + k as f32 / 12.0);
+                    p(0.5 + 0.34 * t.cos(), 0.9 + 0.32 * t.sin())
+                })
+                .collect();
+            line(arc);
+        }
+        Icon::Report => {
+            closed(vec![p(0.2, 0.1), p(0.8, 0.1), p(0.8, 0.9), p(0.2, 0.9)]);
+            for y in [0.32, 0.5, 0.68] {
+                line(vec![p(0.33, y), p(0.67, y)]);
+            }
         }
     }
 }
