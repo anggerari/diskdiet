@@ -291,11 +291,10 @@ mod core {
             let b = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip("Disk Diet");
-            let b = if cfg!(target_os = "macos") {
-                b.with_icon_templated(normal_icon())
-            } else {
-                b.with_icon(normal_icon()).with_title("Disk Diet")
-            };
+            #[cfg(target_os = "macos")]
+            let b = b.with_icon_templated(normal_icon());
+            #[cfg(not(target_os = "macos"))]
+            let b = b.with_icon(normal_icon()).with_title("Disk Diet");
             self.tray = b.build().ok();
             self.items = Some(items);
             self.refresh();
@@ -331,9 +330,9 @@ mod core {
                 }
                 if level != self.level {
                     let _ = match level {
-                        Level::Ok if cfg!(target_os = "macos") => {
-                            tray.set_icon_templated(Some(normal_icon()))
-                        }
+                        #[cfg(target_os = "macos")]
+                        Level::Ok => tray.set_icon_templated(Some(normal_icon())),
+                        #[cfg(not(target_os = "macos"))]
                         Level::Ok => tray.set_icon(Some(normal_icon())),
                         Level::Low => tray.set_icon(Some(ring([245, 158, 11], false))),
                         Level::Critical => tray.set_icon(Some(ring([239, 68, 68], false))),
