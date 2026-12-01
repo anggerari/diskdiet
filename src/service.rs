@@ -101,6 +101,18 @@ pub struct Installed {
     pub args: Vec<String>,
 }
 
+/// The low-space alert threshold, when the alert job is installed.
+pub fn alert_below(home: &Path) -> Option<u64> {
+    let j = read(home, "alert")?;
+    let i = j.args.iter().position(|a| a == "--below")?;
+    crate::util::parse_size(j.args.get(i + 1)?).ok()
+}
+
+/// The threshold the forecast and the menu bar icon use: the alert's, or 20 GB.
+pub fn low_space_threshold(home: &Path) -> u64 {
+    alert_below(home).unwrap_or(20 * 1024 * 1024 * 1024)
+}
+
 /// The `diskdiet` command to run in the background: this program when it is
 /// the CLI, otherwise the CLI next to it (inside the app bundle, Homebrew's
 /// bin folder or /usr/bin), never the desktop app itself.
@@ -295,8 +307,21 @@ pub mod menubar {
             .join(format!("{LABEL}.plist"))
     }
 
+    /// Linux: the desktop autostart entry.
+    pub fn autostart_path(home: &Path) -> PathBuf {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
+            .join("autostart/diskdiet-menubar.desktop")
+    }
+
     pub fn installed(home: &Path) -> bool {
-        plist_path(home).exists()
+        if cfg!(target_os = "macos") {
+            plist_path(home).exists()
+        } else {
+            autostart_path(home).exists()
+        }
     }
 
     /// The menu bar program next to this one, if it's there.
@@ -373,13 +398,35 @@ pub mod menubar {
         Ok(())
     }
 
+    /// Start at login (desktop autostart), and start now unless `start_now` is false.
     #[cfg(not(target_os = "macos"))]
-    pub fn install(_: &Path, _: &Path, _: bool) -> Result<()> {
-        anyhow::bail!("the menu bar icon is only available on macOS")
+    pub fn install(home: &Path, exe: &Path, start_now: bool) -> Result<()> {
+        let path = autostart_path(home);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(
+            &path,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Disk Diet tray icon\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n",
+                exe.display()
+            ),
+        )?;
+        if start_now {
+            std::process::Command::new(exe).spawn()?;
+        }
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn uninstall(_: &Path, _: bool) -> Result<()> {
+    pub fn uninstall(home: &Path, quit: bool) -> Result<()> {
+        let path = autostart_path(home);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        if quit {
+            let _ = std::process::Command::new("pkill")
+                .args(["-x", "diskdiet-menubar"])
+                .output();
+        }
         Ok(())
     }
 }

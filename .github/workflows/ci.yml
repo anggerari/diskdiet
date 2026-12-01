@@ -31,12 +31,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -eu
-          cargo build --features gui
+          cargo build --features gui,menubar
           scripts/package-deb.sh target/debug dist 0.0.0-ci.1 amd64
           sudo apt-get install -y desktop-file-utils
           sudo apt-get install -y ./dist/diskdiet_0.0.0-ci.1_amd64.deb
           dpkg -s diskdiet | grep -q '^Version: 0.0.0~ci.1$'
           diskdiet --version
           test -x /usr/bin/diskdiet-gui
+          test -x /usr/bin/diskdiet-menubar
           desktop-file-validate /usr/share/applications/diskdiet.desktop
           sudo apt-get remove -y diskdiet

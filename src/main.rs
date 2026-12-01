@@ -1,5 +1,6 @@
 mod picker;
 mod tui;
+mod watch;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -60,6 +61,38 @@ enum Cmd {
         prune: bool,
         #[command(flatten)]
         clean: CleanFlags,
+    },
+    /// Find identical files and pick extra copies to remove
+    Dupes {
+        /// Folders to search [default: Downloads, Desktop, Documents, Pictures, Movies]
+        paths: Vec<PathBuf>,
+        /// Only files at least this big [default: 1MB]
+        #[arg(long, value_parser = parse_size)]
+        min_size: Option<u64>,
+        /// Only list the sets of copies; don't offer to delete
+        #[arg(long)]
+        list: bool,
+        #[command(flatten)]
+        clean: CleanFlags,
+    },
+    /// Write a scan as a Markdown or HTML report (nothing is deleted)
+    Report {
+        #[command(flatten)]
+        filters: Filters,
+        /// md or html [default: from the file name, else md]
+        #[arg(long)]
+        format: Option<String>,
+        /// Write to this file instead of printing
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Replace folder names with folder-1, folder-2, ...
+        #[arg(long)]
+        anonymize: bool,
+    },
+    /// Watch free space live and see which folders grow
+    Watch {
+        /// Folder whose subfolders to watch [default: your home folder]
+        path: Option<PathBuf>,
     },
     /// Notify when free space drops below a threshold
     Alert {
@@ -131,6 +164,15 @@ struct Filters {
     /// Skip AI coding tools (Claude Code, Codex, opencode, Cursor, ...)
     #[arg(long)]
     no_ai_tools: bool,
+    /// Also list apps you haven't opened in a while and leftovers of deleted apps (macOS)
+    #[arg(long)]
+    apps: bool,
+    /// Also look for duplicate files in Downloads, Desktop, Documents, Pictures and Movies
+    #[arg(long)]
+    dupes: bool,
+    /// Also list iOS backups, Mail and Messages attachments and Time Machine snapshots (macOS)
+    #[arg(long)]
+    personal: bool,
 }
 
 #[derive(Args, Clone, Default)]
@@ -248,6 +290,9 @@ impl Filters {
         o.git = !self.no_git;
         o.ai_models = !self.no_ai;
         o.ai_tools = !self.no_ai_tools;
+        o.apps = self.apps;
+        o.dupes = self.dupes;
+        o.personal = self.personal;
         Ok(o)
     }
 }
@@ -263,7 +308,22 @@ fn gather_scan(opts: &Options, cfg: &Config, home: &Path) -> engine::Scan {
     for w in std::mem::take(&mut scan.warnings) {
         eprintln!("  {} {w}", style("warning:").yellow());
     }
+    if scan.needs_access {
+        eprintln!(
+            "  {} some personal folders need Full Disk Access for your terminal (System Settings → Privacy & Security)",
+            style("note:").cyan()
+        );
+    }
     scan
+}
+
+/// Reclaimable bytes per category, for the space history.
+fn by_category(items: &[Item]) -> std::collections::BTreeMap<String, u64> {
+    let mut m = std::collections::BTreeMap::new();
+    for i in items {
+        *m.entry(i.category().label().to_string()).or_insert(0) += i.size;
+    }
+    m
 }
 
 fn print_docker_disk(d: &docker::DiskFile) {
@@ -345,12 +405,16 @@ fn cmd_scan(filters: Filters, json: bool) -> Result<()> {
     let opts = filters.options(&cfg, &home)?;
     let scan = gather_scan(&opts, &cfg, &home);
     let items = scan.items;
+    diskdiet::forecast::record(by_category(&items));
     let smart = cfg.smart_caches.unwrap_or(true);
     if json {
+        let policy = AutoPolicy::default();
         let out = serde_json::json!({
             "version": diskdiet::VERSION,
             "free_space": free_space(&home),
             "reclaimable": items.iter().map(|i| i.size).sum::<u64>(),
+            "auto_reclaimable": items.iter().filter(|i| i.auto_selected(policy)).map(|i| i.size).sum::<u64>(),
+            "needs_full_disk_access": scan.needs_access,
             "items": items.iter().map(|i| i.to_json(&home, smart)).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -649,8 +713,111 @@ fn cmd_docker(prune: bool, f: CleanFlags) -> Result<()> {
     Ok(())
 }
 
+fn cmd_dupes(paths: Vec<PathBuf>, min_size: Option<u64>, list: bool, f: CleanFlags) -> Result<()> {
+    let home = home()?;
+    let cfg = Config::load(&home)?;
+    let mut opts = Options::from_config(&cfg, &home);
+    only(&mut opts, false, false, false, false);
+    opts.dupes = true;
+    if !paths.is_empty() {
+        opts.dupes_paths = paths;
+    }
+    if let Some(m) = min_size {
+        opts.dupes_min_size = m;
+    }
+    if list {
+        let pb = spinner();
+        pb.set_message("Looking for duplicate files…");
+        let sets = diskdiet::dupes::find(&opts.dupes_paths, opts.dupes_min_size);
+        pb.finish_and_clear();
+        if sets.is_empty() {
+            println!("No duplicate files found.");
+            return Ok(());
+        }
+        let wasted: u64 = sets.iter().map(|s| s.wasted()).sum();
+        println!(
+            "{} set(s) of identical files, {} in extra copies.\n",
+            sets.len(),
+            style(human_bytes(wasted)).bold()
+        );
+        for s in &sets {
+            println!("{}", style(human_bytes(s.files[0].size)).bold());
+            for (i, f) in s.files.iter().enumerate() {
+                let tag = if i == 0 {
+                    style("keep").green()
+                } else {
+                    style("copy").dim()
+                };
+                println!("  {tag}  {}", diskdiet::util::pretty_path(&f.path, &home));
+            }
+        }
+        return Ok(());
+    }
+    run_clean("duplicates", opts, &cfg, &home, f)
+}
+
+fn cmd_report(
+    filters: Filters,
+    format: Option<String>,
+    output: Option<PathBuf>,
+    anonymize: bool,
+) -> Result<()> {
+    use diskdiet::report;
+    let home = home()?;
+    let cfg = Config::load(&home)?;
+    let opts = filters.options(&cfg, &home)?;
+    let fmt = match format.as_deref() {
+        Some(f) => report::Format::parse(f).context("--format must be md or html")?,
+        None => output
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| report::Format::parse(&e.to_string_lossy()))
+            .unwrap_or(report::Format::Markdown),
+    };
+    let scan = gather_scan(&opts, &cfg, &home);
+    let text = report::render(
+        &scan.items,
+        &home,
+        &report::Options {
+            format: fmt,
+            anonymize,
+            disk: diskdiet::util::disk_space(&home),
+            host_label: if cfg!(target_os = "macos") {
+                "Mac"
+            } else {
+                "Computer"
+            }
+            .into(),
+        },
+    );
+    match output {
+        Some(p) => {
+            std::fs::write(&p, text).with_context(|| p.display().to_string())?;
+            println!("Wrote {}", p.display());
+        }
+        None => print!("{text}"),
+    }
+    Ok(())
+}
+
+fn cmd_watch(path: Option<PathBuf>) -> Result<()> {
+    let root = match path {
+        Some(p) => p,
+        None => home()?,
+    };
+    if !root.is_dir() {
+        bail!("not a folder: {}", root.display());
+    }
+    if !io::stdout().is_terminal() {
+        bail!("watch needs a terminal");
+    }
+    watch::run(&root)?;
+    Ok(())
+}
+
 fn cmd_alert(below: u64, no_notify: bool) -> Result<()> {
     let home = home()?;
+    diskdiet::forecast::record(Default::default());
     match alert::check(&home, below, !no_notify)? {
         alert::Check::Ok(free) => println!(
             "OK: {} free (alert below {}).",
@@ -791,6 +958,37 @@ fn cmd_stats(json: bool) -> Result<()> {
     }
     println!("  Items:   {}", s.items_removed);
     println!("  Runs:    {}", s.runs);
+    let samples = diskdiet::forecast::load();
+    let home = home()?;
+    let below = service::low_space_threshold(&home);
+    let recent = diskdiet::forecast::recent(&samples, 30, now_secs());
+    match diskdiet::forecast::forecast(&recent, below) {
+        Some(f) if f.days_left.is_some() => println!(
+            "  Trend:   using ~{} a day; below {} in {}",
+            human_bytes(f.per_day as u64),
+            human_bytes(below),
+            style(diskdiet::forecast::describe_days(
+                f.days_left.unwrap_or(0.0)
+            ))
+            .bold()
+        ),
+        Some(_) => println!("  Trend:   free space is steady or growing"),
+        None => println!(
+            "  Trend:   {}",
+            style("not enough history yet (needs a few days of scans or the alert job)").dim()
+        ),
+    }
+    let grew = diskdiet::forecast::growth(&samples, 7);
+    if !grew.is_empty() {
+        println!(
+            "  Grew:    {}",
+            grew.iter()
+                .take(3)
+                .map(|(c, b)| format!("{c} +{}", human_bytes(*b)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     if !s.history.is_empty() {
         println!();
         println!("  {}", style("Recent runs").dim());
@@ -903,6 +1101,19 @@ fn main() {
             clean,
         } => cmd_big(paths, min_size, clean),
         Cmd::Docker { prune, clean } => cmd_docker(prune, clean),
+        Cmd::Dupes {
+            paths,
+            min_size,
+            list,
+            clean,
+        } => cmd_dupes(paths, min_size, list, clean),
+        Cmd::Report {
+            filters,
+            format,
+            output,
+            anonymize,
+        } => cmd_report(filters, format, output, anonymize),
+        Cmd::Watch { path } => cmd_watch(path),
         Cmd::Alert { below, no_notify } => cmd_alert(below, no_notify),
         Cmd::Undo { list, id, yes } => cmd_undo(list, id, yes),
         Cmd::Stats { json } => cmd_stats(json),

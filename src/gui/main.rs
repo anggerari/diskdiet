@@ -30,6 +30,7 @@ use diskdiet::{stats, undo, VERSION};
 use icons::Icon;
 use theme::Palette;
 
+/// "Clean up" sections; Everything shows these.
 const CATEGORIES: [Category; 5] = [
     Category::Project,
     Category::Cache,
@@ -38,8 +39,29 @@ const CATEGORIES: [Category; 5] = [
     Category::Big,
 ];
 
+/// "Find" sections: looked at on request, never selected for you.
+const FIND: [Category; 3] = [Category::Dupes, Category::Apps, Category::Personal];
+
+/// Order of `App::include`.
+const INCLUDE: [Category; 8] = [
+    Category::Project,
+    Category::Cache,
+    Category::Ai,
+    Category::Docker,
+    Category::Big,
+    Category::Dupes,
+    Category::Apps,
+    Category::Personal,
+];
+
+fn include_index(c: Category) -> usize {
+    INCLUDE.iter().position(|&x| x == c).unwrap_or(0)
+}
+
 fn main() -> eframe::Result {
     diskdiet::util::augment_path();
+    // Before the app finishes launching, so a click that launched it counts.
+    diskdiet::notify::listen_for_clicks();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Disk Diet")
@@ -49,7 +71,7 @@ fn main() -> eframe::Result {
                     .unwrap_or_default(),
             )
             .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([860.0, 520.0]),
+            .with_min_inner_size([860.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -57,6 +79,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             let mut app = App::new(&cc.egui_ctx);
+            // Dev snapshots of the Find sections.
+            if std::env::var_os("DISKDIET_SNAPSHOT_FIND").is_some() {
+                app.include[include_index(Category::Dupes)] = true;
+                app.include[include_index(Category::Personal)] = true;
+            }
             app.start_update_check(&cc.egui_ctx);
             // `diskdiet-gui --scan [folders...]` starts scanning right away.
             let args: Vec<String> = std::env::args().skip(1).collect();
@@ -81,7 +108,17 @@ enum View {
     Cleanup(Option<Category>),
     Explore,
     Stats,
+    Report,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Scan,
+    Automatic,
+    Rules,
+    Hidden,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,6 +158,8 @@ struct RowView {
     warn: bool,
     reveal: Option<PathBuf>,
     haystack: String,
+    /// Shown only: diskdiet can't remove it (needs sudo, or it's your data).
+    locked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,7 +256,7 @@ struct App {
     // settings
     paths: Vec<String>,
     new_path: String,
-    include: [bool; 5],
+    include: [bool; 8],
     older_days: u32,
     min_mb: u32,
     git: bool,
@@ -232,6 +271,14 @@ struct App {
     scanned: bool,
     warnings: Vec<String>,
     docker_disk: Option<diskdiet::docker::DiskFile>,
+    /// Personal folders couldn't be read: Full Disk Access is missing.
+    needs_access: bool,
+    /// Free-space history, for the forecast.
+    space: Vec<diskdiet::forecast::Sample>,
+    settings_tab: SettingsTab,
+    report_html: bool,
+    report_anon: bool,
+    report_note: Option<(String, bool)>,
     // explore
     explore_dir: PathBuf,
     // automatic cleanup settings
@@ -449,18 +496,27 @@ fn describe(item: &Item, home: &Path, smart: bool) -> RowView {
             if let Some(w) = &e.warn {
                 pills.push((w.clone(), Tone::Warn));
             }
+            use diskdiet::extras::Group;
+            if e.report_only() {
+                pills.push(("shown only".to_string(), Tone::Neutral));
+            }
             let (icon, color) = match e.group {
-                diskdiet::extras::Group::Dev => (Icon::Layers, theme::CACHE_SLATE),
-                _ => (Icon::Sparkle, theme::AI_VIOLET),
+                Group::Dev => (Icon::Layers, theme::CACHE_SLATE),
+                Group::Git => (Icon::Folder, theme::kind_color("git")),
+                Group::Dupe => (Icon::Copy, theme::FILE_TAN),
+                Group::App => (Icon::App, theme::DOCKER_BLUE),
+                Group::Personal => (Icon::Person, theme::FILE_TAN),
+                Group::Model | Group::Tool => (Icon::Sparkle, theme::AI_VIOLET),
             };
+            let plain = matches!(e.group, Group::Dev | Group::Git | Group::Dupe | Group::App);
             (
-                if e.group == diskdiet::extras::Group::Dev {
+                if plain || e.group == Group::Personal {
                     e.name.clone()
                 } else {
                     format!("{} · {}", e.tool, e.name)
                 },
                 e.detail.clone(),
-                if e.group == diskdiet::extras::Group::Dev {
+                if plain || e.group == Group::Personal {
                     e.tool.to_string()
                 } else {
                     e.kind_label()
@@ -504,7 +560,9 @@ fn describe(item: &Item, home: &Path, smart: bool) -> RowView {
         What::Artifact { kind, .. } => kind.clone(),
         _ => type_label.clone(),
     };
+    let locked = matches!(&item.what, What::Extra(e) if e.report_only());
     RowView {
+        locked,
         category: item.category(),
         haystack: format!("{name} {detail} {type_label}").to_lowercase(),
         kind,
@@ -515,7 +573,11 @@ fn describe(item: &Item, home: &Path, smart: bool) -> RowView {
         age,
         age_days,
         size: item.size,
-        size_label: human_bytes(item.size),
+        size_label: if item.size == 0 && matches!(item.what, What::Extra(_)) {
+            "?".into()
+        } else {
+            human_bytes(item.size)
+        },
         pills,
         warn,
         reveal,
@@ -530,6 +592,9 @@ fn category_icon(c: Option<Category>) -> Icon {
         Some(Category::Docker) => Icon::Cube,
         Some(Category::Big) => Icon::File,
         Some(Category::Ai) => Icon::Sparkle,
+        Some(Category::Dupes) => Icon::Copy,
+        Some(Category::Apps) => Icon::App,
+        Some(Category::Personal) => Icon::Person,
     }
 }
 
@@ -771,7 +836,7 @@ impl App {
             cfg,
             paths,
             new_path: String::new(),
-            include: [true, true, true, true, false],
+            include: [true, true, true, true, false, false, true, false],
             git: true,
             settings_note: None,
             items: Arc::new(Vec::new()),
@@ -781,6 +846,15 @@ impl App {
             scanned: false,
             warnings: Vec::new(),
             docker_disk: None,
+            needs_access: false,
+            space: {
+                diskdiet::forecast::record(Default::default());
+                diskdiet::forecast::load()
+            },
+            settings_tab: SettingsTab::General,
+            report_html: true,
+            report_anon: false,
+            report_note: None,
             explore_dir: dirs::home_dir().unwrap_or_default(),
             auto,
             view: View::Cleanup(None),
@@ -812,7 +886,16 @@ impl App {
         o.older_than =
             (self.older_days > 0).then(|| Duration::from_secs(self.older_days as u64 * 86_400));
         o.min_size = self.min_mb as u64 * 1024 * 1024;
-        [o.projects, o.caches, o.ai_models, o.docker, o.big] = self.include;
+        [
+            o.projects,
+            o.caches,
+            o.ai_models,
+            o.docker,
+            o.big,
+            o.dupes,
+            o.apps,
+            o.personal,
+        ] = self.include;
         o.ai_tools = o.ai_models;
         o.git = self.git;
         o
@@ -928,6 +1011,13 @@ impl App {
         if let Some(scan) = s.scan.take() {
             self.warnings = scan.warnings;
             self.docker_disk = scan.docker_disk;
+            self.needs_access = scan.needs_access;
+            let mut by: BTreeMap<String, u64> = BTreeMap::new();
+            for i in &scan.items {
+                *by.entry(i.category().label().to_string()).or_insert(0) += i.size;
+            }
+            diskdiet::forecast::record(by);
+            self.space = diskdiet::forecast::load();
             self.rows = scan
                 .items
                 .iter()
@@ -1032,7 +1122,11 @@ impl App {
     }
 
     fn in_view(&self, i: usize, cat: Option<Category>) -> bool {
-        !self.gone[i] && cat.is_none_or(|c| self.rows[i].category == c)
+        !self.gone[i]
+            && match cat {
+                Some(c) => self.rows[i].category == c,
+                None => CATEGORIES.contains(&self.rows[i].category),
+            }
     }
 
     /// Indices visible in the current list, sorted.
@@ -1282,7 +1376,7 @@ impl App {
 
     fn set_all(&mut self, idx: &[usize], on: bool) {
         for &i in idx {
-            self.selected[i] = on;
+            self.selected[i] = on && !self.rows[i].locked;
         }
     }
 
@@ -1301,7 +1395,23 @@ impl App {
         ctx.request_repaint();
         if frames == 1 {
             match std::env::var("DISKDIET_SNAPSHOT_VIEW").as_deref() {
-                Ok("settings" | "settings-bottom") => self.view = View::Settings,
+                Ok("settings" | "settings-scroll") => self.view = View::Settings,
+                Ok("settings-bottom" | "automatic") => {
+                    self.view = View::Settings;
+                    self.settings_tab = SettingsTab::Automatic;
+                }
+                Ok("settings-scan") => {
+                    self.view = View::Settings;
+                    self.settings_tab = SettingsTab::Scan;
+                }
+                Ok("rules") => {
+                    self.view = View::Settings;
+                    self.settings_tab = SettingsTab::Rules;
+                }
+                Ok("dupes") => self.view = View::Cleanup(Some(Category::Dupes)),
+                Ok("apps") => self.view = View::Cleanup(Some(Category::Apps)),
+                Ok("personal") => self.view = View::Cleanup(Some(Category::Personal)),
+                Ok("report") => self.view = View::Report,
                 Ok("stats") => self.view = View::Stats,
                 Ok("projects") => self.view = View::Cleanup(Some(Category::Project)),
                 Ok("ai") => self.view = View::Cleanup(Some(Category::Ai)),
@@ -1425,6 +1535,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.poll();
         let ctx = ui.ctx().clone();
+        if diskdiet::notify::take_open_stats() {
+            self.view = View::Stats;
+        }
         self.snapshot_tick(&ctx);
         self.shortcuts(&ctx);
         let p = theme::current(&ctx);
@@ -1452,6 +1565,7 @@ impl eframe::App for App {
                 }
                 View::Explore => self.explore_view(ui, &p),
                 View::Stats => self.stats_view(ui, &p),
+                View::Report => self.report_view(ui, &p),
                 View::Settings => self.settings_view(ui, &p),
             });
         self.confirm_dialog(&ctx, &p);
@@ -1509,14 +1623,30 @@ impl App {
                     };
                     self.nav_item(ui, p, view, label, icon, count);
                 }
-                ui.add_space(10.0);
+                ui.add_space(6.0);
                 section_label(ui, "FIND", p);
                 ui.add_space(2.0);
                 self.nav_item(ui, p, View::Explore, "Explore", Icon::Map, None);
-                ui.add_space(10.0);
-                section_label(ui, "APP", p);
+                for c in FIND {
+                    let count = (self.scanned && self.include[include_index(c)])
+                        .then(|| self.totals(Some(c)).0);
+                    self.nav_item(
+                        ui,
+                        p,
+                        View::Cleanup(Some(c)),
+                        c.label(),
+                        category_icon(Some(c)),
+                        count,
+                    );
+                }
+                ui.add_space(6.0);
+                section_label(ui, "INSIGHTS", p);
                 ui.add_space(2.0);
                 self.nav_item(ui, p, View::Stats, "Stats", Icon::Chart, None);
+                self.nav_item(ui, p, View::Report, "Report", Icon::Report, None);
+                ui.add_space(6.0);
+                section_label(ui, "APP", p);
+                ui.add_space(2.0);
                 self.nav_item(ui, p, View::Settings, "Settings", Icon::Gear, None);
 
                 // Pin the storage card to the bottom, laid out top-down.
@@ -1543,7 +1673,7 @@ impl App {
     ) {
         let active = self.view == view;
         let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 27.0), Sense::click());
         if active {
             ui.painter()
                 .rect_filled(rect, 7.0, p.accent.gamma_multiply(0.14));
@@ -1983,6 +2113,17 @@ impl App {
                 if rescan.clicked() {
                     self.start_scan(&ctx);
                 }
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::new(RichText::new("Export…").color(p.text))
+                            .min_size(Vec2::new(0.0, 30.0)),
+                    )
+                    .on_hover_text("Save this scan as an HTML or Markdown report")
+                    .clicked()
+                {
+                    self.view = View::Report;
+                }
                 // Search field with icon and shortcut hint.
                 egui::Frame::new()
                     .fill(p.input)
@@ -2300,6 +2441,66 @@ impl App {
         }
     }
 
+    /// Duplicates: keep row `i`'s file and offer its twin instead.
+    fn keep_copy(&mut self, i: usize) {
+        let What::Extra(e) = &self.items[i].what else {
+            return;
+        };
+        let Some(swapped) = diskdiet::dupes::swap(e, &self.home) else {
+            return;
+        };
+        let item = Item {
+            size: swapped.size,
+            what: What::Extra(swapped),
+        };
+        self.rows[i] = describe(&item, &self.home, self.smart);
+        self.selected[i] = false;
+        Arc::make_mut(&mut self.items)[i] = item;
+    }
+
+    /// Projects: remember a per-project rule and apply it to this row.
+    fn add_rule(&mut self, i: usize, keep: Option<String>, days: Option<u32>) {
+        let Some(project) = self.rows[i].reveal.as_ref().and_then(|p| p.parent()) else {
+            return;
+        };
+        let key = pretty_path(project, &self.home);
+        let older = days.map(|d| format!("{d}d"));
+        let res = config::add_project_rule(&self.home, &key, keep.as_deref(), older.as_deref());
+        self.cfg = Config::load(&self.home).unwrap_or_default();
+        match res {
+            Ok(()) => {
+                let gone = keep.is_some()
+                    || days.is_some_and(|d| self.rows[i].age_days.is_some_and(|a| a < d as u64));
+                if gone {
+                    self.gone[i] = true;
+                    self.selected[i] = false;
+                }
+                self.toast = Some(Toast {
+                    ok: true,
+                    title: match (&keep, days) {
+                        (Some(k), _) => format!("{k} in {key} will be kept"),
+                        (_, Some(d)) => format!("{key} is cleaned only after {d} days untouched"),
+                        _ => "Rule saved".into(),
+                    },
+                    body: "Change it in Settings → Rules.".into(),
+                    errors: Vec::new(),
+                    undo: None,
+                    unhide: None,
+                });
+            }
+            Err(e) => {
+                self.toast = Some(Toast {
+                    ok: false,
+                    title: "Couldn't save that rule".into(),
+                    body: format!("{e:#}"),
+                    errors: Vec::new(),
+                    undo: None,
+                    unhide: None,
+                })
+            }
+        }
+    }
+
     fn unhide(&mut self, key: &str, value: &str) {
         let res = config::remove_from_list(&self.home, key, value);
         self.cfg = Config::load(&self.home).unwrap_or_default();
@@ -2341,9 +2542,21 @@ impl App {
     }
 
     fn cleanup(&mut self, ui: &mut Ui, cat: Option<Category>, p: &Palette) {
+        if let Some(c) = cat.filter(|c| FIND.contains(c)) {
+            if !self.include[include_index(c)] {
+                self.find_intro(ui, c, p);
+                return;
+            }
+        }
         self.top_bar(ui, cat, p);
         ui.add_space(12.0);
         self.toast_banner(ui, p);
+        if cat.is_none() && !self.review_only {
+            self.overview(ui, p);
+        }
+        if cat == Some(Category::Personal) && self.needs_access {
+            self.access_card(ui, p);
+        }
         for w in &self.warnings {
             ui.horizontal(|ui| {
                 icons::icon(ui, Icon::Warning, 14.0, p.warn);
@@ -2366,6 +2579,8 @@ impl App {
                     "Nothing matches your filter."
                 } else if cat == Some(Category::Big) && !self.include[4] {
                     "Big files aren't scanned yet. Turn them on in Settings, then rescan."
+                } else if cat.is_some_and(|c| FIND.contains(&c)) {
+                    "Nothing found here."
                 } else {
                     "Nothing to clean here. Already lean."
                 };
@@ -2394,6 +2609,8 @@ impl App {
         let mut folder_set: Option<(Vec<usize>, bool)> = None;
         let mut delete_one: Option<usize> = None;
         let mut hide_one: Option<usize> = None;
+        let mut keep_copy: Option<usize> = None;
+        let mut rule: Option<(usize, Option<String>, Option<u32>)> = None;
         let mut sort_click: Option<SortKey> = None;
         let sort = self.sort;
         let rows = &self.rows;
@@ -2700,6 +2917,7 @@ impl App {
                                 row.col(|ui| {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if !busy
+                                            && !r.locked
                                             && icons::icon_button(
                                                 ui,
                                                 Icon::Trash,
@@ -2742,10 +2960,53 @@ impl App {
                                     });
                                 });
                                 let resp = row.response();
-                                if !action && !busy && resp.clicked() {
+                                if !action && !busy && !r.locked && resp.clicked() {
                                     toggles.push(i);
                                 }
+                                let resp = if r.locked {
+                                    resp.on_hover_text(
+                                        "Disk Diet only shows this. The note says what to do.",
+                                    )
+                                } else {
+                                    resp
+                                };
                                 resp.context_menu(|ui| {
+                                    if r.category == Category::Dupes
+                                        && ui.button("Keep this copy instead").clicked()
+                                    {
+                                        keep_copy = Some(i);
+                                        ui.close();
+                                    }
+                                    if r.category == Category::Project && r.kind != "Git" {
+                                        if let Some(dir) = r
+                                            .reveal
+                                            .as_ref()
+                                            .and_then(|p| p.file_name())
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                        {
+                                            if ui
+                                                .button(format!(
+                                                    "Always keep {dir} in this project"
+                                                ))
+                                                .clicked()
+                                            {
+                                                rule = Some((i, Some(dir), None));
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.menu_button(
+                                            "Clean this project only when untouched for",
+                                            |ui| {
+                                                for d in [3u32, 7, 14, 30] {
+                                                    if ui.button(format!("{d} days")).clicked() {
+                                                        rule = Some((i, None, Some(d)));
+                                                        ui.close();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        ui.separator();
+                                    }
                                     if ui.button("Never show this again").clicked() {
                                         hide_one = Some(i);
                                         ui.close();
@@ -2792,6 +3053,12 @@ impl App {
         }
         if let Some(i) = hide_one {
             self.hide(i);
+        }
+        if let Some(i) = keep_copy {
+            self.keep_copy(i);
+        }
+        if let Some((i, keep, days)) = rule {
+            self.add_rule(i, keep, days);
         }
         if let Some(k) = sort_click {
             self.sort = if self.sort.0 == k {
@@ -3034,6 +3301,10 @@ impl App {
     }
 
     fn stats_view(&mut self, ui: &mut Ui, p: &Palette) {
+        egui::ScrollArea::vertical().show(ui, |ui| self.stats_inner(ui, p));
+    }
+
+    fn stats_inner(&mut self, ui: &mut Ui, p: &Palette) {
         ui.label(RichText::new("Stats").size(21.0).strong().color(p.text));
         ui.label(
             RichText::new("Everything Disk Diet has cleaned on this computer: CLI, app and background service.")
@@ -3081,6 +3352,7 @@ impl App {
             }
             ui.add_space(16.0);
         }
+        self.forecast_card(ui, p);
         let s = &self.stats;
         if s.runs == 0 {
             card(ui, p, |ui| {
@@ -3240,6 +3512,7 @@ impl App {
         diskdiet::explore::sort(&mut entries);
         let total: u64 = entries.iter().map(|e| e.size).sum();
         let mut go: Option<PathBuf> = None;
+        let mut protect: Option<PathBuf> = None;
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -3262,6 +3535,7 @@ impl App {
             });
         });
         ui.add_space(10.0);
+        self.toast_banner(ui, p);
 
         // Breadcrumb: ~ / code / app
         ui.horizontal_wrapped(|ui| {
@@ -3345,6 +3619,20 @@ impl App {
                             if resp.clicked() && e.is_dir {
                                 go = Some(e.path.clone());
                             }
+                            resp.context_menu(|ui| {
+                                if e.is_dir && ui.button("Look inside").clicked() {
+                                    go = Some(e.path.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Show in Finder").clicked() {
+                                    engine::reveal(&e.path);
+                                    ui.close();
+                                }
+                                if ui.button("Never clean anything in here").clicked() {
+                                    protect = Some(e.path.clone());
+                                    ui.close();
+                                }
+                            });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if icons::icon_button(
                                     ui,
@@ -3371,6 +3659,22 @@ impl App {
         }
         if let Some(d) = go {
             self.explore_dir = d;
+        }
+        if let Some(path) = protect {
+            let v = pretty_path(&path, &self.home);
+            let res = config::add_to_list(&self.home, "protected", &v);
+            self.cfg = Config::load(&self.home).unwrap_or_default();
+            self.toast = Some(Toast {
+                ok: res.is_ok(),
+                title: match &res {
+                    Ok(_) => format!("Disk Diet won't clean anything in {v}"),
+                    Err(e) => format!("Couldn't save that: {e:#}"),
+                },
+                body: "Undo it in Settings → Hidden.".into(),
+                errors: Vec::new(),
+                undo: None,
+                unhide: res.is_ok().then(|| ("protected".to_string(), v.clone())),
+            });
         }
     }
 
@@ -3587,9 +3891,9 @@ impl App {
         let mut area = egui::ScrollArea::vertical();
         // Dev snapshots of the lower half of Settings.
         if self.snapshot.is_some()
-            && std::env::var("DISKDIET_SNAPSHOT_VIEW").as_deref() == Ok("settings-bottom")
+            && std::env::var("DISKDIET_SNAPSHOT_VIEW").as_deref() == Ok("settings-scroll")
         {
-            area = area.vertical_scroll_offset(1200.0); // lands on Automatic cleanup and Hidden items
+            area = area.vertical_scroll_offset(600.0);
         }
         area.show(ui, |ui| {
             ui.label(RichText::new("Settings").size(21.0).strong().color(p.text));
@@ -3600,6 +3904,42 @@ impl App {
             );
             ui.add_space(16.0);
 
+            // Tabs
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (tab, label) in [
+                    (SettingsTab::General, "General"),
+                    (SettingsTab::Scan, "What to scan"),
+                    (SettingsTab::Automatic, "Automatic"),
+                    (SettingsTab::Rules, "Rules"),
+                    (SettingsTab::Hidden, "Hidden"),
+                ] {
+                    let active = self.settings_tab == tab;
+                    let g = ui.painter().layout_no_wrap(
+                        label.to_string(),
+                        FontId::proportional(13.0),
+                        if active { p.text } else { p.dim },
+                    );
+                    let (r, resp) =
+                        ui.allocate_exact_size(g.size() + Vec2::new(22.0, 12.0), Sense::click());
+                    if active {
+                        ui.painter().rect_filled(r, 7.0, p.card);
+                        ui.painter().rect_stroke(r, 7.0, Stroke::new(1.0, p.border), StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(r, 7.0, p.hover);
+                    }
+                    ui.painter().galley(r.center() - g.size() / 2.0, g, p.text);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        self.settings_tab = tab;
+                    }
+                }
+            });
+            ui.add_space(14.0);
+            let tab = self.settings_tab;
+            if tab == SettingsTab::General {
             // Folders
             card(ui, p, |ui| {
                 ui.set_width(ui.available_width());
@@ -3654,6 +3994,8 @@ impl App {
             });
             ui.add_space(12.0);
 
+            }
+            if tab == SettingsTab::Scan {
             // What to look for
             card(ui, p, |ui| {
                 ui.set_width(ui.available_width());
@@ -3665,8 +4007,11 @@ impl App {
                     "Models (Ollama, Hugging Face, LM Studio…) and AI coding tools' caches and old chat history. Never selected for you except tool caches.",
                     "Images, stopped containers, unused volumes, build cache",
                     "Installers, archives, videos and backups in Downloads, Desktop, Documents, Movies",
+                    "Identical files in Downloads, Desktop, Documents, Pictures and Movies. Never selected for you.",
+                    "Apps you haven't opened in 90 days, and leftovers of deleted apps. Never selected for you.",
+                    "iPhone backups, Mail and Messages attachments, Time Machine snapshots. Never selected for you.",
                 ];
-                for (k, c) in CATEGORIES.iter().enumerate() {
+                for (k, c) in INCLUDE.iter().enumerate() {
                     let mut v = self.include[k];
                     setting_row(ui, p, c.label(), descs[k], |ui| {
                         toggle(ui, &mut v, p);
@@ -3721,6 +4066,8 @@ impl App {
             });
             ui.add_space(12.0);
 
+            }
+            if tab == SettingsTab::General {
             // Cleaning
             card(ui, p, |ui| {
                 ui.set_width(ui.available_width());
@@ -3794,6 +4141,8 @@ impl App {
             });
             ui.add_space(12.0);
 
+            }
+            if matches!(tab, SettingsTab::General | SettingsTab::Scan) {
             ui.horizontal(|ui| {
                 if primary_button(ui, "  Save as defaults  ", p.accent, p.on_accent, true)
                     .clicked()
@@ -3847,10 +4196,28 @@ impl App {
             });
             ui.add_space(16.0);
 
-            self.auto_card(ui, p);
-            ui.add_space(12.0);
-            self.hidden_card(ui, p);
-            ui.add_space(16.0);
+            }
+            match tab {
+                SettingsTab::Automatic => {
+                    self.auto_card(ui, p);
+                    ui.add_space(16.0);
+                }
+                SettingsTab::Rules => {
+                    self.rules_card(ui, p);
+                    ui.add_space(16.0);
+                }
+                SettingsTab::Hidden => {
+                    self.hidden_card(ui, p);
+                    ui.add_space(16.0);
+                }
+                _ => {}
+            }
+            if matches!(tab, SettingsTab::Automatic | SettingsTab::Rules | SettingsTab::Hidden) {
+                if let Some((msg, ok)) = &self.settings_note {
+                    ui.label(RichText::new(msg).size(12.0).color(if *ok { p.ok } else { p.warn }));
+                    ui.add_space(8.0);
+                }
+            }
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("Disk Diet {VERSION} (beta)"))
@@ -3867,6 +4234,636 @@ impl App {
                 );
             });
         });
+    }
+}
+
+fn category_color(c: Category, p: &Palette) -> Color32 {
+    match c {
+        Category::Project => p.accent,
+        Category::Cache => theme::CACHE_SLATE,
+        Category::Ai => theme::AI_VIOLET,
+        Category::Docker => theme::DOCKER_BLUE,
+        Category::Big | Category::Dupes | Category::Personal => theme::FILE_TAN,
+        Category::Apps => theme::DOCKER_BLUE,
+    }
+}
+
+/// Save dialog. Returns the chosen path.
+fn pick_save_path(default_name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let out = Command::new("osascript")
+        .args([
+            "-e",
+            &format!(
+                "POSIX path of (choose file name with prompt \"Save the report\" default name \"{default_name}\")"
+            ),
+        ])
+        .output()
+        .ok()?;
+    #[cfg(not(target_os = "macos"))]
+    let out = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            &format!("--filename={default_name}"),
+        ])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !s.is_empty()).then(|| PathBuf::from(s))
+}
+
+/// Free space over time, with the trend continued as a dashed line.
+fn space_chart(
+    ui: &mut Ui,
+    samples: &[diskdiet::forecast::Sample],
+    fc: Option<&diskdiet::forecast::Forecast>,
+    below: u64,
+    p: &Palette,
+) {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 150.0), Sense::hover());
+    let painter = ui.painter_at(rect.expand2(Vec2::new(4.0, 20.0)));
+    let Some(first) = samples.first() else { return };
+    let last = samples.last().unwrap_or(first);
+    let t0 = first.at as f64;
+    let now = last.at as f64;
+    // Show the trend ahead for up to as long as the history goes back, max 30 days.
+    let ahead = fc
+        .and_then(|f| f.days_left)
+        .map(|d| {
+            (d * 86_400.0)
+                .min((now - t0).max(86_400.0))
+                .min(30.0 * 86_400.0)
+        })
+        .unwrap_or(0.0);
+    let t1 = (now + ahead).max(t0 + 1.0);
+    let top = samples
+        .iter()
+        .map(|s| s.free)
+        .max()
+        .unwrap_or(1)
+        .max(below)
+        .max(1) as f64
+        * 1.15;
+    let x = |t: f64| rect.left() + ((t - t0) / (t1 - t0)) as f32 * rect.width();
+    let y = |b: f64| rect.bottom() - (b / top).clamp(0.0, 1.0) as f32 * rect.height();
+    // Grid: the threshold.
+    let ty = y(below as f64);
+    let mut xx = rect.left();
+    while xx < rect.right() {
+        painter.line_segment(
+            [
+                Pos2::new(xx, ty),
+                Pos2::new((xx + 5.0).min(rect.right()), ty),
+            ],
+            Stroke::new(1.0, p.warn.gamma_multiply(0.7)),
+        );
+        xx += 9.0;
+    }
+    painter.text(
+        Pos2::new(rect.left() + 4.0, ty - 3.0),
+        Align2::LEFT_BOTTOM,
+        format!("{} alert", human_bytes(below)),
+        FontId::proportional(10.5),
+        p.warn,
+    );
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, p.border),
+    );
+    let pts: Vec<Pos2> = samples
+        .iter()
+        .map(|s| Pos2::new(x(s.at as f64), y(s.free as f64)))
+        .collect();
+    // Soft fill under the line.
+    if pts.len() > 1 {
+        let mut area = pts.clone();
+        area.push(Pos2::new(pts[pts.len() - 1].x, rect.bottom()));
+        area.push(Pos2::new(pts[0].x, rect.bottom()));
+        for w in pts.windows(2) {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    w[0],
+                    w[1],
+                    Pos2::new(w[1].x, rect.bottom()),
+                    Pos2::new(w[0].x, rect.bottom()),
+                ],
+                p.accent.gamma_multiply(0.10),
+                Stroke::NONE,
+            ));
+        }
+        painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, p.accent)));
+    } else if let Some(pt) = pts.first() {
+        painter.circle_filled(*pt, 3.0, p.accent);
+    }
+    if let (Some(f), Some(end)) = (fc, pts.last()) {
+        if ahead > 0.0 {
+            let target = (last.free as f64 - f.per_day * ahead / 86_400.0).max(0.0);
+            let to = Pos2::new(x(now + ahead), y(target));
+            let n = 24;
+            for k in (0..n).step_by(2) {
+                let a = end.lerp(to, k as f32 / n as f32);
+                let b = end.lerp(to, (k + 1) as f32 / n as f32);
+                painter.line_segment([a, b], Stroke::new(2.0, p.accent.gamma_multiply(0.6)));
+            }
+        }
+    }
+    painter.text(
+        rect.left_bottom() + Vec2::new(0.0, 4.0),
+        Align2::LEFT_TOP,
+        diskdiet::util::date_string(first.at),
+        FontId::proportional(10.5),
+        p.faint,
+    );
+    painter.text(
+        Pos2::new(x(now), rect.bottom() + 4.0),
+        if ahead > 0.0 {
+            Align2::CENTER_TOP
+        } else {
+            Align2::RIGHT_TOP
+        },
+        "now",
+        FontId::proportional(10.5),
+        p.faint,
+    );
+    if let Some(h) = resp.hover_pos() {
+        if let Some((s, pt)) = samples
+            .iter()
+            .zip(&pts)
+            .min_by(|a, b| (a.1.x - h.x).abs().total_cmp(&(b.1.x - h.x).abs()))
+        {
+            painter.circle_filled(*pt, 4.0, p.accent);
+            resp.on_hover_text(format!(
+                "{} free · {}",
+                human_bytes(s.free),
+                diskdiet::util::date_string(s.at)
+            ));
+        }
+    }
+}
+
+impl App {
+    /// The forecast sentence, if there's enough history.
+    fn forecast_text(&self) -> Option<(String, bool)> {
+        use diskdiet::forecast;
+        let below = diskdiet::service::low_space_threshold(&self.home);
+        let recent = forecast::recent(&self.space, 30, now_secs());
+        let f = forecast::forecast(&recent, below)?;
+        Some(match f.days_left {
+            Some(d) if d < 1.0 => (format!("You're below {} now.", human_bytes(below)), true),
+            Some(d) => (
+                format!(
+                    "Using about {} a day. At this rate you'll be below {} in {}.",
+                    human_bytes(f.per_day as u64),
+                    human_bytes(below),
+                    forecast::describe_days(d)
+                ),
+                d < 21.0,
+            ),
+            None => ("Free space is steady or growing.".into(), false),
+        })
+    }
+
+    /// Everything: what can be cleaned, split by kind, and the trend.
+    fn overview(&self, ui: &mut Ui, p: &Palette) {
+        let mut parts: Vec<(Category, u64)> = CATEGORIES
+            .iter()
+            .map(|&c| (c, self.totals(Some(c)).1))
+            .filter(|(_, b)| *b > 0)
+            .collect();
+        parts.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+        let reclaim: u64 = parts.iter().map(|(_, b)| b).sum();
+        if reclaim == 0 {
+            return;
+        }
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} could go", human_bytes(reclaim)))
+                        .strong()
+                        .color(p.text),
+                );
+                if let Some((_, free)) = self.disk {
+                    ui.label(
+                        RichText::new(format!(
+                            "· {} free now, {} if all of it went",
+                            human_bytes(free),
+                            human_bytes(free + reclaim)
+                        ))
+                        .size(12.0)
+                        .color(p.dim),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::hover());
+            let painter = ui.painter();
+            let mut x = rect.left();
+            let gap = 2.0;
+            for (k, (c, b)) in parts.iter().enumerate() {
+                let w = rect.width() * (*b as f32 / reclaim as f32);
+                let w = if k + 1 == parts.len() {
+                    rect.right() - x
+                } else {
+                    w
+                };
+                let r = Rect::from_min_size(
+                    Pos2::new(x, rect.top()),
+                    Vec2::new((w - gap).max(2.0), rect.height()),
+                );
+                painter.rect_filled(r, 3.0, category_color(*c, p));
+                x += w;
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (c, b) in &parts {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(r.center(), 4.0, category_color(*c, p));
+                    ui.label(
+                        RichText::new(format!("{} {}", c.label(), human_bytes(*b)))
+                            .size(11.5)
+                            .color(p.dim),
+                    );
+                    ui.add_space(8.0);
+                }
+            });
+            if let Some((text, warn)) = self.forecast_text() {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Chart, 13.0, if warn { p.warn } else { p.faint });
+                    ui.label(RichText::new(text).size(12.0).color(if warn {
+                        p.warn
+                    } else {
+                        p.dim
+                    }));
+                });
+            }
+        });
+        ui.add_space(10.0);
+    }
+
+    /// A Find section that isn't turned on yet: what it does, and a button.
+    fn find_intro(&mut self, ui: &mut Ui, c: Category, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let (title, body, points, button): (&str, &str, &[&str], &str) = match c {
+            Category::Dupes => (
+                "Duplicate files",
+                "Finds files that are exactly the same, compared by content, not by name.",
+                &[
+                    "Looks in Downloads, Desktop, Documents, Pictures and Movies",
+                    "Files of 1 MB or more; the newest copy is kept",
+                    "Nothing is selected for you. Right-click a copy to keep it instead",
+                ],
+                "Find duplicates",
+            ),
+            Category::Apps => (
+                "Apps",
+                "Apps you haven't opened in months, and files that deleted apps left in your Library.",
+                &[
+                    "Unused means not opened for 90 days, by Spotlight's record",
+                    "Leftovers are only listed when no installed app uses them",
+                    "Nothing is selected for you",
+                ],
+                "Look at my apps",
+            ),
+            _ => (
+                "Personal",
+                "Your own files that take a lot of space. Disk Diet shows them; you decide.",
+                &[
+                    "iPhone and iPad backups, with device name and date",
+                    "Mail and Messages attachments (shown only)",
+                    "Time Machine local snapshots, which macOS can thin",
+                ],
+                "Look at these",
+            ),
+        };
+        ui.add_space((ui.available_height() * 0.12).max(16.0));
+        ui.vertical_centered(|ui| {
+            icons::icon(ui, category_icon(Some(c)), 34.0, p.accent);
+            ui.add_space(10.0);
+            ui.label(RichText::new(title).size(22.0).strong().color(p.text));
+            ui.add_space(4.0);
+            ui.label(RichText::new(body).color(p.dim));
+            ui.add_space(14.0);
+            ui.allocate_ui(Vec2::new(440.0_f32.min(ui.available_width()), 0.0), |ui| {
+                card(ui, p, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        for t in points {
+                            ui.horizontal(|ui| {
+                                icons::icon(ui, Icon::Check, 14.0, p.accent);
+                                ui.label(RichText::new(*t).size(12.5).color(p.text));
+                            });
+                        }
+                    });
+                });
+            });
+            ui.add_space(14.0);
+            let idle = self.phase == Phase::Idle;
+            if primary_button(ui, &format!("   {button}   "), p.accent, p.on_accent, idle).clicked()
+            {
+                self.include[include_index(c)] = true;
+                self.start_scan(&ctx);
+            }
+            if c == Category::Personal && cfg!(target_os = "macos") {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("macOS may need you to give Disk Diet Full Disk Access first.")
+                        .size(11.5)
+                        .color(p.faint),
+                );
+            }
+        });
+    }
+
+    /// Personal: Mail, Messages or backups couldn't be read.
+    fn access_card(&mut self, ui: &mut Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        egui::Frame::new()
+            .fill(p.warn.gamma_multiply(0.08))
+            .stroke(Stroke::new(1.0, p.warn.gamma_multiply(0.4)))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Warning, 18.0, p.warn);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Grant Full Disk Access to see everything")
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new("macOS protects Mail, Messages and device backups. Turn on Disk Diet in System Settings → Privacy & Security → Full Disk Access, then check again.")
+                                .size(12.0)
+                                .color(p.dim),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Check again").clicked() {
+                            self.start_scan(&ctx);
+                        }
+                        if ui.button("Open System Settings").clicked() {
+                            open_url(diskdiet::personal::ACCESS_URL);
+                        }
+                    });
+                });
+            });
+        ui.add_space(10.0);
+    }
+
+    fn report_view(&mut self, ui: &mut Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        ui.label(RichText::new("Report").size(21.0).strong().color(p.text));
+        ui.label(
+            RichText::new("Save this scan as a page to share or keep. Nothing is deleted.")
+                .size(12.0)
+                .color(p.dim),
+        );
+        ui.add_space(16.0);
+        if !self.scanned {
+            card(ui, p, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Scan first").strong().color(p.text));
+                ui.label(RichText::new("The report is made from your latest scan.").color(p.dim));
+                ui.add_space(8.0);
+                if primary_button(
+                    ui,
+                    "  Scan  ",
+                    p.accent,
+                    p.on_accent,
+                    self.phase == Phase::Idle,
+                )
+                .clicked()
+                {
+                    self.start_scan(&ctx);
+                }
+            });
+            return;
+        }
+        let left: Vec<usize> = (0..self.rows.len()).filter(|&i| !self.gone[i]).collect();
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("What's in it").strong().color(p.text));
+            ui.add_space(6.0);
+            for c in INCLUDE {
+                let (n, b) = left
+                    .iter()
+                    .filter(|&&i| self.rows[i].category == c)
+                    .fold((0, 0u64), |(n, b), &i| (n + 1, b + self.rows[i].size));
+                if n == 0 {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    icons::icon(ui, category_icon(Some(c)), 14.0, p.faint);
+                    ui.label(RichText::new(c.label()).color(p.text));
+                    ui.label(
+                        RichText::new(format!("{n} items"))
+                            .size(12.0)
+                            .color(p.faint),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(human_bytes(b)).monospace().color(p.dim));
+                    });
+                });
+            }
+        });
+        ui.add_space(12.0);
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            let mut html = self.report_html;
+            setting_row(
+                ui,
+                p,
+                "Format",
+                "HTML opens in any browser. Markdown pastes into issues and wikis.",
+                |ui| {
+                    ui.selectable_value(&mut html, false, "Markdown");
+                    ui.selectable_value(&mut html, true, "HTML");
+                },
+            );
+            self.report_html = html;
+            let mut anon = self.report_anon;
+            setting_row(
+                ui,
+                p,
+                "Hide folder names",
+                "Your home folder is always written as ~. This also replaces folder names with folder-1, folder-2, …",
+                |ui| {
+                    toggle(ui, &mut anon, p);
+                },
+            );
+            self.report_anon = anon;
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if primary_button(ui, "  Save report…  ", p.accent, p.on_accent, true).clicked() {
+                let ext = if self.report_html { "html" } else { "md" };
+                if let Some(path) = pick_save_path(&format!("Disk Diet report.{ext}")) {
+                    let items: Vec<Item> = left.iter().map(|&i| self.items[i].clone()).collect();
+                    let text = diskdiet::report::render(
+                        &items,
+                        &self.home,
+                        &diskdiet::report::Options {
+                            format: if self.report_html {
+                                diskdiet::report::Format::Html
+                            } else {
+                                diskdiet::report::Format::Markdown
+                            },
+                            anonymize: self.report_anon,
+                            disk: self.disk,
+                            host_label: if cfg!(target_os = "macos") {
+                                "Mac"
+                            } else {
+                                "Computer"
+                            }
+                            .into(),
+                        },
+                    );
+                    self.report_note = Some(match std::fs::write(&path, text) {
+                        Ok(()) => (path.display().to_string(), true),
+                        Err(e) => (format!("Couldn't save: {e}"), false),
+                    });
+                }
+            }
+            if let Some((msg, ok)) = self.report_note.clone() {
+                if ok {
+                    ui.label(RichText::new("Saved").size(12.0).color(p.ok));
+                    if ui.link(RichText::new("Open").size(12.0)).clicked() {
+                        open_url(&msg);
+                    }
+                    if ui
+                        .link(RichText::new("Show in Finder").size(12.0))
+                        .clicked()
+                    {
+                        engine::reveal(Path::new(&msg));
+                    }
+                } else {
+                    ui.label(RichText::new(msg).size(12.0).color(p.warn));
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Same as `diskdiet report` in the terminal.")
+                .size(11.5)
+                .color(p.faint),
+        );
+    }
+
+    /// Stats: free space over time and where it's heading.
+    fn forecast_card(&self, ui: &mut Ui, p: &Palette) {
+        use diskdiet::forecast;
+        let below = diskdiet::service::low_space_threshold(&self.home);
+        let recent = forecast::recent(&self.space, 30, now_secs());
+        let fc = forecast::forecast(&recent, below);
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Free space, last 30 days")
+                    .strong()
+                    .color(p.text),
+            );
+            match self.forecast_text() {
+                Some((t, warn)) => {
+                    ui.label(
+                        RichText::new(t)
+                            .size(12.0)
+                            .color(if warn { p.warn } else { p.dim }),
+                    );
+                }
+                None => {
+                    ui.label(
+                        RichText::new("A trend shows up after a few days. Disk Diet notes your free space when it opens, after scans and from the menu bar icon.")
+                            .size(12.0)
+                            .color(p.faint),
+                    );
+                }
+            }
+            ui.add_space(8.0);
+            if !recent.is_empty() {
+                space_chart(ui, &recent, fc.as_ref(), below, p);
+                ui.add_space(18.0);
+            }
+            let grew = forecast::growth(&self.space, 7);
+            if !grew.is_empty() {
+                ui.label(
+                    RichText::new("Grew most this week")
+                        .size(12.0)
+                        .strong()
+                        .color(p.text),
+                );
+                for (c, b) in grew.iter().take(4) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(c).size(12.0).color(p.dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("+{}", human_bytes(*b)))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(p.warn),
+                            );
+                        });
+                    });
+                }
+            }
+        });
+        ui.add_space(16.0);
+    }
+
+    /// Settings → Rules: per-project rules from right-clicking a project.
+    fn rules_card(&mut self, ui: &mut Ui, p: &Palette) {
+        let mut remove: Option<String> = None;
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Project rules").strong().color(p.text));
+            ui.label(
+                RichText::new("Right-click a project in Projects to add one: keep a folder there, or clean it only after it's been untouched for a while.")
+                    .size(12.0)
+                    .color(p.dim),
+            );
+            ui.add_space(6.0);
+            if self.cfg.project.is_empty() {
+                ui.label(RichText::new("No rules yet.").size(12.0).color(p.faint));
+            }
+            for r in &self.cfg.project {
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Folder, 14.0, p.faint);
+                    ui.label(RichText::new(&r.path).monospace().color(p.text));
+                    let mut what = Vec::new();
+                    if !r.keep.is_empty() {
+                        what.push(format!("keep {}", r.keep.join(", ")));
+                    }
+                    if let Some(o) = &r.older_than {
+                        what.push(format!("only after {o} untouched"));
+                    }
+                    ui.label(RichText::new(what.join(" · ")).size(12.0).color(p.dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(r.path.clone());
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(path) = remove {
+            let res = config::remove_project_rule(&self.home, &path);
+            self.cfg = Config::load(&self.home).unwrap_or_default();
+            self.settings_note = Some(match res {
+                Ok(_) => (
+                    format!("Removed the rule for {path}. Rescan to see its items."),
+                    true,
+                ),
+                Err(e) => (format!("Couldn't remove it: {e:#}"), false),
+            });
+        }
     }
 }
 

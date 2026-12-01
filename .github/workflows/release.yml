@@ -59,7 +59,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - run: cargo build --release --locked --features ${{ runner.os == 'macOS' && 'gui,menubar' || 'gui' }} --target ${{ matrix.target }}
+      - run: cargo build --release --locked --features gui,menubar --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |
@@ -68,7 +68,7 @@ jobs:
           NAME="diskdiet-${TAG}-${{ matrix.target }}"
           BIN="target/${{ matrix.target }}/release"
           mkdir -p "$OUT/$NAME"
-          cp "$BIN/diskdiet" "$BIN/diskdiet-gui" README.md LICENSE "$OUT/$NAME/"
+          cp "$BIN/diskdiet" "$BIN/diskdiet-gui" "$BIN/diskdiet-menubar" README.md LICENSE "$OUT/$NAME/"
           tar -C "$OUT/$NAME" -czf "$OUT/$NAME.tar.gz" .
           if [ "${{ runner.os }}" = "macOS" ]; then
             scripts/bundle-macos.sh "$BIN/diskdiet-gui" "$OUT" "${TAG#v}"

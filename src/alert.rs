@@ -7,7 +7,13 @@ use anyhow::Result;
 
 use crate::util::{free_space, human_bytes};
 
+/// A notification you can click (inside Disk Diet.app), else a plain one.
 pub fn notify(title: &str, body: &str) -> Result<()> {
+    crate::notify::send(title, body)
+}
+
+/// A plain notification: `osascript` on macOS, `notify-send` on Linux.
+pub fn plain_notify(title: &str, body: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");

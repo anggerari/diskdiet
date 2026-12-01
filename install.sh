@@ -46,6 +46,7 @@ tar -xzf "$TMP/$FILE" -C "$TMP"
 mkdir -p "$DIR"
 install -m 755 "$TMP/diskdiet" "$DIR/diskdiet"
 [ -f "$TMP/diskdiet-gui" ] && install -m 755 "$TMP/diskdiet-gui" "$DIR/diskdiet-gui"
+[ -f "$TMP/diskdiet-menubar" ] && install -m 755 "$TMP/diskdiet-menubar" "$DIR/diskdiet-menubar"
 
 echo "Installed diskdiet $TAG to $DIR"
 case ":$PATH:" in

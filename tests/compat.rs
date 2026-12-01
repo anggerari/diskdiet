@@ -40,6 +40,9 @@ const SURFACE: &[(&[&str], &[&str])] = &[
             "--no-git",
             "--no-ai",
             "--no-ai-tools",
+            "--apps",
+            "--dupes",
+            "--personal",
         ],
     ),
     (
@@ -78,6 +81,15 @@ const SURFACE: &[(&[&str], &[&str])] = &[
             "--docker-volumes",
         ],
     ),
+    (
+        &["dupes"],
+        &["--min-size", "--list", "--yes", "--dry-run", "--trash"],
+    ),
+    (
+        &["report"],
+        &["--format", "--output", "--anonymize", "--no-docker"],
+    ),
+    (&["watch"], &[]),
     (&["undo"], &["--list", "--id", "--yes"]),
     (&["alert"], &["--below", "--no-notify"]),
     (&["stats"], &["--json"]),
@@ -142,11 +154,19 @@ fn every_config_key_still_parses() {
         keep_docker = ["postgres:*"]
         notify_after_clean = false
         ai_history_days = 60
+        unused_apps_days = 120
+        dupes_min_size = "5MB"
+        dupes_paths = ["~/Downloads"]
 
         [[rules]]
         dir = "dist"
         markers = ["vite.config.ts"]
         kind = "Vite"
+
+        [[project]]
+        path = "~/code/client"
+        keep = ["node_modules"]
+        older_than = "3d"
         "#,
     )
     .expect("a documented config key was removed or renamed");
@@ -195,7 +215,14 @@ fn scan_json_keeps_its_fields() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    for k in ["version", "free_space", "reclaimable", "items"] {
+    for k in [
+        "version",
+        "free_space",
+        "reclaimable",
+        "auto_reclaimable",
+        "needs_full_disk_access",
+        "items",
+    ] {
         assert!(v.get(k).is_some(), "scan --json lost `{k}`");
     }
     let item = &v["items"][0];

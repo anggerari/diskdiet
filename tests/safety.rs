@@ -459,3 +459,76 @@ fn hidden_items_stay_hidden() {
     assert_eq!(paths, vec![other]);
     assert!(items.iter().all(|i| i.category() != engine::Category::Ai));
 }
+
+#[test]
+fn duplicates_are_never_selected_and_the_kept_copy_survives() {
+    let home = Sandbox::new("dupes");
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    let older = home.path("Downloads/report.pdf");
+    let newer = home.path("Documents/report.pdf");
+    for p in [&older, &newer] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, &data).unwrap();
+    }
+    age_file(&older, 30);
+    let mut opts = options(&home.0);
+    opts.projects = false;
+    opts.dupes = true;
+    opts.dupes_paths = vec![home.path("Downloads"), home.path("Documents")];
+    opts.dupes_min_size = 1000;
+    let items = scan(&home.0, &opts);
+    assert_eq!(items.len(), 1);
+    let it = &items[0];
+    assert_eq!(it.category(), engine::Category::Dupes);
+    assert!(!it.default_selected() && !it.auto_selected(AutoPolicy::default()));
+    // The newest copy is the one kept.
+    assert_eq!(it.reveal_path(), Some(older.as_path()));
+    let out = delete(&items, &home.0);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert!(!older.exists() && newer.exists());
+}
+
+#[test]
+fn project_rules_keep_folders_and_wait_longer() {
+    let home = Sandbox::new("rules");
+    home.node_project("code/client");
+    let fresh = home.node_project("code/fresh");
+    let other = home.node_project("code/other");
+    let cfg = Config::parse(&format!(
+        "[[project]]\npath = {:?}\nkeep = [\"node_modules\"]\n\n[[project]]\npath = {:?}\nolder_than = \"30d\"\n",
+        home.path("code/client").to_string_lossy(),
+        home.path("code/fresh").to_string_lossy(),
+    ))
+    .unwrap();
+    let items = engine::gather(&options(&home.0), &cfg, &home.0, &|_| {}).items;
+    let paths = artifact_paths(&items);
+    assert_eq!(paths, vec![other], "kept and too-fresh projects stay out");
+    assert!(fresh.exists());
+}
+
+#[test]
+fn rows_diskdiet_only_shows_can_never_be_removed() {
+    use diskdiet::extras::{Action, Extra, Group};
+    let home = Sandbox::new("report-only");
+    let file = home.file("Library/Messages/Attachments/a.jpg", 4096);
+    let mut e = Extra::row(
+        Group::Personal,
+        "Messages",
+        "Photos and files in your chats".into(),
+        String::new(),
+        Action::Report("delete attachments in Messages".into()),
+    );
+    e.size = 4096;
+    e.selected = true;
+    e.auto = true;
+    e.reveal = Some(file.clone());
+    let item = Item {
+        size: e.size,
+        what: What::Extra(e),
+    };
+    assert!(!item.default_selected());
+    assert!(!item.auto_selected(AutoPolicy::default()));
+    let out = engine::delete(&[&item], &home.0, DeleteOptions::default(), &|_, _| {});
+    assert_eq!(out.errors.len(), 1);
+    assert!(file.exists());
+}

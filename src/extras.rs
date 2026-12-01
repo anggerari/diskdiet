@@ -27,8 +27,16 @@ pub enum Group {
     Model,
     /// AI coding tools: caches, old versions, chat history.
     Tool,
-    /// Xcode and Android SDK leftovers.
+    /// Xcode and Android SDK leftovers, Homebrew, Linux packages.
     Dev,
+    /// Extra copies of the same file.
+    Dupe,
+    /// Apps you don't use and what deleted apps left behind.
+    App,
+    /// Your own files: iOS backups, Mail and Messages, Time Machine snapshots.
+    Personal,
+    /// Merged git worktrees and branches.
+    Git,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +54,15 @@ pub enum Action {
     },
     /// `xcrun simctl <args>`.
     Simctl(Vec<String>),
+    /// Run a tool, e.g. `brew autoremove` or `git worktree remove <dir>`.
+    Command {
+        program: String,
+        args: Vec<String>,
+        cwd: Option<PathBuf>,
+    },
+    /// Nothing diskdiet will do itself; shows the command to run (needs sudo,
+    /// or it's personal data).
+    Report(String),
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +87,8 @@ pub struct Extra {
     pub reveal: Option<PathBuf>,
     /// Your own data (chat history), not a cache.
     pub history: bool,
+    /// For a duplicate: the copy that is kept.
+    pub twin: Option<PathBuf>,
 }
 
 impl Extra {
@@ -83,7 +102,39 @@ impl Extra {
             Group::Model => "AI model".into(),
             Group::Tool if self.history => "AI history".into(),
             Group::Tool => "AI tool".into(),
-            Group::Dev => self.tool.into(),
+            Group::Dupe => "duplicate".into(),
+            Group::Dev | Group::App | Group::Personal | Group::Git => self.tool.into(),
+        }
+    }
+
+    /// Only shown; diskdiet can't remove it itself.
+    pub fn report_only(&self) -> bool {
+        matches!(self.action, Action::Report(_))
+    }
+
+    /// A row with nothing selected, for the newer finders to fill in.
+    pub fn row(
+        group: Group,
+        tool: &'static str,
+        name: String,
+        detail: String,
+        action: Action,
+    ) -> Self {
+        Extra {
+            group,
+            tool,
+            name,
+            detail,
+            action,
+            size: 0,
+            selected: false,
+            auto: false,
+            warn: None,
+            modified: None,
+            process: None,
+            reveal: None,
+            history: false,
+            twin: None,
         }
     }
 
@@ -115,6 +166,7 @@ pub fn find(home: &Path, f: Find) -> Vec<Extra> {
         out.extend(history(home, f.history_days));
     }
     if f.dev {
+        out.extend(device_support(home));
         out.extend(android(home));
         out.extend(gradle(home));
         out.extend(simulators(home));
@@ -134,12 +186,12 @@ pub fn find(home: &Path, f: Find) -> Vec<Extra> {
 
 // ───────────────────────────── helpers ─────────────────────────────
 
-fn mtime(p: &Path) -> Option<SystemTime> {
+pub(crate) fn mtime(p: &Path) -> Option<SystemTime> {
     fs::symlink_metadata(p).ok()?.modified().ok()
 }
 
 /// Newest modification time of `p` and the entries directly inside it.
-fn newest_mtime(p: &Path) -> Option<SystemTime> {
+pub(crate) fn newest_mtime(p: &Path) -> Option<SystemTime> {
     let own = mtime(p);
     let inner = fs::read_dir(p)
         .ok()
@@ -151,7 +203,7 @@ fn newest_mtime(p: &Path) -> Option<SystemTime> {
     own.max(inner)
 }
 
-fn size_of(p: &Path) -> u64 {
+pub(crate) fn size_of(p: &Path) -> u64 {
     match fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => dir_size(p),
         Ok(m) => {
@@ -167,7 +219,7 @@ fn size_of(p: &Path) -> u64 {
     }
 }
 
-fn subdirs(p: &Path) -> Vec<PathBuf> {
+pub(crate) fn subdirs(p: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = fs::read_dir(p)
         .ok()
         .into_iter()
@@ -180,7 +232,7 @@ fn subdirs(p: &Path) -> Vec<PathBuf> {
     v
 }
 
-fn files(p: &Path) -> Vec<PathBuf> {
+pub(crate) fn files(p: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = fs::read_dir(p)
         .ok()
         .into_iter()
@@ -193,12 +245,12 @@ fn files(p: &Path) -> Vec<PathBuf> {
     v
 }
 
-fn is_hidden(p: &Path) -> bool {
+pub(crate) fn is_hidden(p: &Path) -> bool {
     p.file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with('.'))
 }
 
-fn name(p: &Path) -> String {
+pub(crate) fn name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -213,14 +265,14 @@ pub fn version_key(s: &str) -> Vec<u64> {
 }
 
 /// Every version folder except the newest.
-fn older_versions(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn older_versions(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut dirs = dirs;
     dirs.sort_by_key(|p| version_key(&name(p)));
     dirs.pop();
     dirs
 }
 
-fn pretty(p: &Path, home: &Path) -> String {
+pub(crate) fn pretty(p: &Path, home: &Path) -> String {
     crate::util::pretty_path(p, home)
 }
 
@@ -376,6 +428,7 @@ fn ollama(home: &Path) -> Vec<Extra> {
                 process: None,
                 reveal: Some(m.clone()),
                 history: false,
+                twin: None,
             }
         })
         .collect()
@@ -418,6 +471,7 @@ fn model_row(tool: &'static str, name: String, path: PathBuf, home: &Path) -> Ex
         process: None,
         reveal: Some(path),
         history: false,
+        twin: None,
     }
 }
 
@@ -596,6 +650,7 @@ fn cache_row(
         modified: None,
         process,
         history: false,
+        twin: None,
     })
 }
 
@@ -649,6 +704,7 @@ fn tool_caches(home: &Path) -> Vec<Extra> {
             modified: None,
             process: None,
             history: false,
+            twin: None,
         });
     }
     out.extend(electron(home, "Claude", "Claude", "Claude"));
@@ -668,6 +724,7 @@ fn tool_caches(home: &Path) -> Vec<Extra> {
             modified: None,
             process: Some("Claude"),
             history: false,
+            twin: None,
         });
     }
     out.extend(cache_row(
@@ -776,6 +833,18 @@ pub fn history_files(home: &Path, days: u32) -> Vec<(&'static str, &'static str,
         })
         .collect();
     out.push(("Codex", "codex", codex));
+
+    // opencode keeps per-session side files (diffs, tool output) next to its
+    // database. Only those old files are offered; the sessions stay.
+    let oc = home.join(".local/share/opencode");
+    let mut opencode: Vec<PathBuf> = ["session_diff", "agent-usage-reminder", "directory-readme"]
+        .iter()
+        .flat_map(|d| files(&oc.join("storage").join(d)))
+        .filter(|p| name(p).starts_with("ses_"))
+        .collect();
+    opencode.extend(files(&oc.join("tool-output")));
+    opencode.retain(|p| older_than(p, cutoff));
+    out.push(("opencode", "opencode", opencode));
     out
 }
 
@@ -799,11 +868,33 @@ fn history(home: &Path, days: u32) -> Vec<Extra> {
             modified: None,
             process: Some(process),
             history: true,
+            twin: None,
         })
         .collect()
 }
 
 // ───────────────────────────── Xcode & Android ─────────────────────────────
+
+/// Debug symbols Xcode copies for every OS version of a connected device:
+/// keep the newest per platform, offer the rest.
+fn device_support(home: &Path) -> Vec<Extra> {
+    let xcode = home.join("Library/Developer/Xcode");
+    let mut out = Vec::new();
+    for platform in ["iOS", "watchOS", "tvOS", "visionOS", "macOS"] {
+        let dir = xcode.join(format!("{platform} DeviceSupport"));
+        for p in older_versions(subdirs(&dir)) {
+            let mut r = dev_row(
+                "Xcode device support",
+                format!("{platform} {}", name(&p)),
+                vec![p],
+                home,
+            );
+            r.warn = None;
+            out.push(r);
+        }
+    }
+    out
+}
 
 pub fn android_sdk(home: &Path) -> Option<PathBuf> {
     ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
@@ -835,6 +926,7 @@ fn dev_row(tool: &'static str, name: String, paths: Vec<PathBuf>, home: &Path) -
         warn: None,
         process: None,
         history: false,
+        twin: None,
     }
 }
 
@@ -929,7 +1021,7 @@ fn gradle(home: &Path) -> Vec<Extra> {
 }
 
 /// Read a property list with the system `plutil` (not an Xcode tool).
-fn read_plist(p: &Path) -> Option<serde_json::Value> {
+pub(crate) fn read_plist(p: &Path) -> Option<serde_json::Value> {
     let out = Command::new("plutil")
         .args(["-convert", "json", "-o", "-"])
         .arg(p)
@@ -1013,6 +1105,7 @@ fn simulators(home: &Path) -> Vec<Extra> {
         modified: None,
         process: None,
         history: false,
+        twin: None,
     }]
 }
 
@@ -1108,6 +1201,26 @@ pub fn delete(e: &Extra, trash: bool, moved: &mut Vec<Trashed>) -> Result<Remove
             }
             Ok(Removed::Freed)
         }
+        Action::Command { program, args, cwd } => {
+            let mut c = Command::new(program);
+            c.args(args);
+            if let Some(d) = cwd {
+                c.current_dir(d);
+            }
+            let out = c.output().with_context(|| program.clone())?;
+            if !out.status.success() {
+                bail!(
+                    "{}: {}",
+                    e.name,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(Removed::Freed)
+        }
+        Action::Report(cmd) => bail!(
+            "{}: diskdiet doesn't remove this; run `{cmd}` yourself",
+            e.name
+        ),
     }
 }
 
