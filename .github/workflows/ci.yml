@@ -26,7 +26,7 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
       - name: Shell scripts parse
-        run: sh -n install.sh && sh -n scripts/bundle-macos.sh && sh -n scripts/homebrew-formula.sh && sh -n scripts/homebrew-cask.sh && sh -n scripts/package-deb.sh
+        run: sh -n install.sh && sh -n scripts/bundle-macos.sh && sh -n scripts/homebrew-formula.sh && sh -n scripts/homebrew-cask.sh && sh -n scripts/package-deb.sh && sh -n scripts/package-release.sh
       - name: Debian package installs and runs
         if: runner.os == 'Linux'
         run: |

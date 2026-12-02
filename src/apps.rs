@@ -16,7 +16,7 @@ use crate::extras::{
 };
 
 /// Where apps live.
-fn app_dirs(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn app_dirs(home: &Path) -> Vec<PathBuf> {
     // Tests and demo screenshots point this at made-up apps.
     if let Some(v) = std::env::var_os("DISKDIET_APP_DIRS") {
         return std::env::split_paths(&v).collect();
@@ -25,7 +25,7 @@ fn app_dirs(home: &Path) -> Vec<PathBuf> {
 }
 
 /// `*.app` bundles in `dirs` and one folder below (e.g. `/Applications/Setapp`).
-fn bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for d in dirs {
         for p in subdirs(d) {

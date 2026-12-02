@@ -31,13 +31,27 @@ pub struct Entry {
     pub restored: bool,
 }
 
+/// A project packed by `diskdiet archive`; undo unpacks it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Archived {
+    /// The `.tar.zst` file.
+    pub archive: PathBuf,
+    /// The project folder it came from.
+    pub original: PathBuf,
+    pub size: u64,
+    #[serde(default)]
+    pub restored: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Clean {
     /// Unix seconds; also the id used by `diskdiet undo --id`.
     pub at: u64,
-    /// "cli", "auto" or "gui".
+    /// "cli", "auto", "gui", "mcp" or "archive".
     pub source: String,
     pub entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archives: Vec<Archived>,
 }
 
 impl Clean {
@@ -45,8 +59,23 @@ impl Clean {
         self.entries.iter().filter(|e| !e.restored)
     }
 
+    pub fn pending_archives(&self) -> impl Iterator<Item = &Archived> {
+        self.archives.iter().filter(|a| !a.restored)
+    }
+
     pub fn can_restore(&self) -> bool {
-        self.pending().next().is_some()
+        self.pending().next().is_some() || self.pending_archives().next().is_some()
+    }
+
+    /// Labels of what can still be put back.
+    pub fn pending_labels(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.pending().map(|e| e.label.clone()).collect();
+        v.dedup();
+        v.extend(
+            self.pending_archives()
+                .map(|a| format!("{} (unpack {})", a.original.display(), a.archive.display())),
+        );
+        v
     }
 
     /// Total size of the scan items that can still be restored.
@@ -55,7 +84,8 @@ impl Clean {
         self.pending()
             .filter(|e| seen.insert(&e.label))
             .map(|e| e.size)
-            .sum()
+            .sum::<u64>()
+            + self.pending_archives().map(|a| a.size).sum::<u64>()
     }
 }
 
@@ -123,19 +153,48 @@ fn record_to(p: &Path, batches: Vec<Batch>, source: &str, at: u64) -> Result<()>
     if entries.is_empty() {
         return Ok(());
     }
-    let mut log = load_from(p);
+    push(p, load_from(p), at, source, entries, Vec::new())
+}
+
+fn push(
+    p: &Path,
+    mut log: Log,
+    at: u64,
+    source: &str,
+    entries: Vec<Entry>,
+    archives: Vec<Archived>,
+) -> Result<()> {
     // Two cleans in the same second would share an id: bump it.
     let at = log.cleans.last().map_or(at, |c| at.max(c.at + 1));
     log.cleans.push(Clean {
         at,
         source: source.into(),
         entries,
+        archives,
     });
     if log.cleans.len() > KEEP {
         let extra = log.cleans.len() - KEEP;
         log.cleans.drain(..extra);
     }
     save_to(p, &log)
+}
+
+/// Remember an archived project so `diskdiet undo` can unpack it.
+pub fn record_archive(archive: &Path, original: &Path, size: u64) -> Result<()> {
+    match path() {
+        Some(p) => record_archive_to(&p, archive, original, size, now_secs()),
+        None => Ok(()),
+    }
+}
+
+fn record_archive_to(p: &Path, archive: &Path, original: &Path, size: u64, at: u64) -> Result<()> {
+    let a = Archived {
+        archive: archive.to_path_buf(),
+        original: original.to_path_buf(),
+        size,
+        restored: false,
+    };
+    push(p, load_from(p), at, "archive", Vec::new(), vec![a])
 }
 
 /// The newest clean that still has something to put back.
@@ -173,7 +232,7 @@ fn restore_from(
     let Some(clean) = log.cleans.iter_mut().find(|c| c.at == at) else {
         anyhow::bail!("no clean with id {at} (see `diskdiet undo --list`)");
     };
-    let total = clean.pending().count();
+    let total = clean.pending().count() + clean.pending_archives().count();
     let mut out = Restored::default();
     let mut failed_labels = std::collections::HashSet::new();
     let mut touched = std::collections::HashSet::new();
@@ -198,6 +257,22 @@ fn restore_from(
         done += 1;
         progress(done, total);
     }
+    let mut archive_bytes = 0;
+    for a in clean.archives.iter_mut().filter(|a| !a.restored) {
+        let dest = a.original.parent().unwrap_or(Path::new("/"));
+        match crate::archive::unpack(&a.archive, dest) {
+            Ok(_) => {
+                a.restored = true;
+                out.restored += 1;
+                archive_bytes += a.size;
+            }
+            Err(err) => out
+                .skipped
+                .push(format!("{}: {err:#}", a.archive.display())),
+        }
+        done += 1;
+        progress(done, total);
+    }
     let mut seen = std::collections::HashSet::new();
     out.bytes = clean
         .entries
@@ -205,7 +280,8 @@ fn restore_from(
         .filter(|e| touched.contains(&e.label) && !failed_labels.contains(&e.label))
         .filter(|e| seen.insert(e.label.clone()))
         .map(|e| e.size)
-        .sum();
+        .sum::<u64>()
+        + archive_bytes;
     save_to(p, &log)?;
     Ok(out)
 }
@@ -329,6 +405,27 @@ mod tests {
         let handle = t[0].handle.clone().expect("trash location");
         trashcan::restore(&f, &handle).unwrap();
         assert_eq!(fs::read(&f).unwrap(), b"hello");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn undo_unpacks_an_archived_project() {
+        let d = tmp("archive");
+        let proj = d.join("old-app");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("main.rs"), "fn main() {}").unwrap();
+        let packed = crate::archive::archive(&proj, None, &[]).unwrap();
+        assert!(!proj.exists());
+        let log = d.join("undo.json");
+        record_archive_to(&log, &packed.archive, &proj, 12, 1000).unwrap();
+        let c = &load_from(&log).cleans[0];
+        assert!(c.can_restore());
+        assert_eq!(c.pending_size(), 12);
+        let out = restore_from(&log, 1000, &|_, _| {}, &|_, _| unreachable!()).unwrap();
+        assert_eq!(out.restored, 1);
+        assert!(proj.join("main.rs").exists());
+        assert!(!packed.archive.exists());
+        assert!(!load_from(&log).cleans[0].can_restore());
         fs::remove_dir_all(d).unwrap();
     }
 }

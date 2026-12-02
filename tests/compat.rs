@@ -43,6 +43,9 @@ const SURFACE: &[(&[&str], &[&str])] = &[
             "--apps",
             "--dupes",
             "--personal",
+            "--vms",
+            "--installers",
+            "--screenshots",
         ],
     ),
     (
@@ -83,7 +86,14 @@ const SURFACE: &[(&[&str], &[&str])] = &[
     ),
     (
         &["dupes"],
-        &["--min-size", "--list", "--yes", "--dry-run", "--trash"],
+        &[
+            "--min-size",
+            "--list",
+            "--similar",
+            "--yes",
+            "--dry-run",
+            "--trash",
+        ],
     ),
     (
         &["report"],
@@ -93,6 +103,10 @@ const SURFACE: &[(&[&str], &[&str])] = &[
     (&["undo"], &["--list", "--id", "--yes"]),
     (&["alert"], &["--below", "--no-notify"]),
     (&["stats"], &["--json"]),
+    (&["diff"], &["--since", "--json"]),
+    (&["archive"], &["--yes"]),
+    (&["unarchive"], &[]),
+    (&["mcp"], &[]),
     (&["config", "init"], &[]),
     (&["config", "path"], &[]),
     (&["config", "show"], &[]),
@@ -106,6 +120,7 @@ const SURFACE: &[(&[&str], &[&str])] = &[
             "--trash",
             "--alert-below",
             "--alert-every",
+            "--clean-before-full",
         ],
     ),
     (&["service", "uninstall"], &[]),
@@ -157,6 +172,13 @@ fn every_config_key_still_parses() {
         unused_apps_days = 120
         dupes_min_size = "5MB"
         dupes_paths = ["~/Downloads"]
+        similar_distance = 4
+        vm_unused_days = 60
+        installers = true
+        screenshots = true
+        screenshots_days = 14
+        archive_dir = "~/Archives"
+        clean_before_full = "7d"
 
         [[rules]]
         dir = "dist"
@@ -288,5 +310,75 @@ fn stats_json_keeps_its_fields() {
     ] {
         assert!(v.get(k).is_some(), "stats --json lost `{k}`");
     }
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn diff_json_keeps_its_fields() {
+    let home = sandbox("diff");
+    let out = diskdiet(&["diff", "--json", "--since", "7d"], &home);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    for k in ["since_days", "from", "to", "folders"] {
+        assert!(v.get(k).is_some(), "diff --json lost `{k}`");
+    }
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn new_categories_use_their_names() {
+    let home = sandbox("cats");
+    let vm = home.join("Parallels/Old.pvm");
+    std::fs::create_dir_all(&vm).unwrap();
+    std::fs::write(vm.join("disk.hdd"), vec![b'x'; 8192]).unwrap();
+    let shots = home.join("Shots");
+    std::fs::create_dir_all(&shots).unwrap();
+    let shot = shots.join("Screenshot 2020-01-02 at 10.11.12.png");
+    std::fs::write(&shot, vec![b'x'; 8192]).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 86_400);
+    for f in [vm.join("disk.hdd"), shot] {
+        std::fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    std::fs::File::open(&vm).unwrap().set_modified(old).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_diskdiet"))
+        .args([
+            "scan",
+            "--json",
+            "--no-projects",
+            "--no-caches",
+            "--no-docker",
+            "--no-ai",
+            "--no-ai-tools",
+            "--vms",
+            "--screenshots",
+            "--min-size",
+            "0B",
+        ])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("DISKDIET_SCREENSHOT_DIR", &shots)
+        .env("DISKDIET_APP_DIRS", home.join("Applications"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cats: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["category"].as_str())
+        .collect();
+    assert!(cats.contains(&"vms"), "{cats:?}");
+    assert!(cats.contains(&"files"), "{cats:?}");
     let _ = std::fs::remove_dir_all(home);
 }

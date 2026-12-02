@@ -32,6 +32,8 @@ pub enum Category {
     Dupes,
     Apps,
     Personal,
+    Vms,
+    Files,
 }
 
 impl Category {
@@ -45,6 +47,8 @@ impl Category {
             Category::Dupes => "Duplicates",
             Category::Apps => "Apps",
             Category::Personal => "Personal",
+            Category::Vms => "Virtual machines",
+            Category::Files => "Old files",
         }
     }
 }
@@ -98,6 +102,8 @@ impl Item {
                 extras::Group::App => Category::Apps,
                 extras::Group::Personal => Category::Personal,
                 extras::Group::Model | extras::Group::Tool => Category::Ai,
+                extras::Group::Vm => Category::Vms,
+                extras::Group::Files => Category::Files,
             },
         }
     }
@@ -291,6 +297,17 @@ pub struct Options {
     pub unused_apps_days: u32,
     /// iOS backups, Mail, Messages, Time Machine snapshots.
     pub personal: bool,
+    /// Similar photos in `dupes_paths` (with `dupes` or on its own).
+    pub similar: bool,
+    pub similar_distance: u32,
+    /// Virtual machines not started for `vm_unused_days`.
+    pub vms: bool,
+    pub vm_unused_days: u32,
+    /// Installers in Downloads whose app is installed.
+    pub installers: bool,
+    /// Old screenshots and screen recordings.
+    pub screenshots: bool,
+    pub screenshots_days: u32,
 }
 
 impl Options {
@@ -344,6 +361,16 @@ impl Options {
             apps: false,
             unused_apps_days: cfg.unused_apps_days.unwrap_or(90),
             personal: false,
+            similar: false,
+            similar_distance: cfg
+                .similar_distance
+                .unwrap_or(crate::dupes::DEFAULT_DISTANCE)
+                .min(64),
+            vms: false,
+            vm_unused_days: cfg.vm_unused_days.unwrap_or(30),
+            installers: cfg.installers,
+            screenshots: cfg.screenshots,
+            screenshots_days: cfg.screenshots_days.unwrap_or(30),
         }
     }
 }
@@ -355,6 +382,8 @@ pub struct Scan {
     pub docker_disk: Option<docker::DiskFile>,
     /// Some personal folders couldn't be read without Full Disk Access.
     pub needs_access: bool,
+    /// Sizes of folders under the scanned paths, for `diff::save`.
+    pub folders: std::collections::HashMap<PathBuf, u64>,
 }
 
 /// Hidden with "Never show this again" (by row name or by tool).
@@ -371,6 +400,8 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
     let mut docker_disk = None;
     let mut needs_access = false;
     let mut extra: Vec<Extra> = Vec::new();
+    let mut folders = std::collections::HashMap::new();
+    let mut pins = Vec::new();
 
     if opts.projects {
         let roots: Vec<PathBuf> = opts
@@ -384,10 +415,23 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
                 }
             })
             .collect();
-        let found = scan::find_artifacts(&roots, home, &cfg.rules, progress);
-        progress(&format!("Measuring {} folders…", found.len()));
+        let walk = scan::walk(&roots, home, &cfg.rules, true, progress);
+        pins = walk.pins;
+        folders = walk.folders;
+        progress(&format!("Measuring {} folders…", walk.artifacts.len()));
         let inspector = GitInspector::default();
-        let measured: Vec<Item> = scan::measure(found)
+        let artifacts = scan::measure(walk.artifacts);
+        // Folder sizes include the build output inside them.
+        for a in &artifacts {
+            if let Some(root) = roots.iter().find(|r| a.path.starts_with(r)) {
+                let depth = a.path.components().count() - root.components().count();
+                if depth <= scan::FOLDER_DEPTH {
+                    *folders.entry(a.path.clone()).or_insert(0) += a.size;
+                }
+                scan::add_to_parents(&mut folders, &a.path, depth, a.size);
+            }
+        }
+        let measured: Vec<Item> = artifacts
             .into_par_iter()
             .filter(|a| {
                 let rule = a.path.parent().and_then(|p| cfg.project_rule(p, home));
@@ -467,6 +511,12 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
     }
 
     if opts.caches {
+        progress("Looking for old toolchains and logs…");
+        extra.extend(crate::toolchains::find(
+            home,
+            &crate::toolchains::read_pins(&pins),
+        ));
+        extra.extend(crate::logs::find(home));
         progress("Asking Homebrew…");
         extra.extend(crate::system::homebrew());
         extra.extend(crate::system::linux(home));
@@ -488,10 +538,48 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
         extra.extend(crate::apps::leftovers(home));
     }
 
+    let mut exact = std::collections::HashSet::new();
     if opts.dupes {
         progress("Looking for duplicate files…");
         let sets = crate::dupes::find(&opts.dupes_paths, opts.dupes_min_size);
+        exact.extend(
+            sets.iter()
+                .flat_map(|s| s.files.iter().map(|f| f.path.clone())),
+        );
         extra.extend(crate::dupes::rows(&sets, home));
+    }
+
+    if opts.similar {
+        progress("Looking for similar photos…");
+        let sets = crate::dupes::similar(
+            &opts.dupes_paths,
+            opts.dupes_min_size,
+            opts.similar_distance,
+            &exact,
+        );
+        extra.extend(crate::dupes::similar_rows(&sets, home));
+    }
+
+    if opts.vms {
+        progress("Looking for virtual machines…");
+        extra.extend(crate::vms::find(home, opts.vm_unused_days));
+        if let Some(d) = docker::available()
+            .then(|| docker::disk_file(home))
+            .flatten()
+            .filter(|d| d.worth_reporting())
+        {
+            extra.push(crate::vms::docker_row(&d, home));
+        }
+    }
+
+    if opts.installers {
+        progress("Looking for old installers…");
+        extra.extend(crate::oldfiles::installers(home));
+    }
+
+    if opts.screenshots {
+        progress("Looking for old screenshots…");
+        extra.extend(crate::oldfiles::screenshots(home, opts.screenshots_days));
     }
 
     if opts.personal {
@@ -556,6 +644,7 @@ pub fn gather(opts: &Options, cfg: &Config, home: &Path, progress: &(dyn Fn(&str
         warnings,
         docker_disk,
         needs_access,
+        folders,
     }
 }
 

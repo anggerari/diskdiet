@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ pub struct Cache {
     pub size: u64,
 }
 
-fn match_rule(name: &str, parent: &Path, custom: &[CustomRule]) -> Option<String> {
+pub(crate) fn match_rule(name: &str, parent: &Path, custom: &[CustomRule]) -> Option<String> {
     if let Some(r) = RULES
         .iter()
         .find(|r| r.dir == name && r.marker.matches(parent))
@@ -46,6 +47,32 @@ fn should_skip(name: &str, path: &Path, home: &Path) -> bool {
     name.starts_with('.') || (name == "Library" && path.parent() == Some(home))
 }
 
+/// Files that pin a toolchain version for a project.
+pub const PIN_FILES: &[&str] = &[
+    ".nvmrc",
+    ".node-version",
+    ".python-version",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "go.mod",
+    ".sdkmanrc",
+];
+
+/// Folder sizes are kept this many levels below each scanned folder.
+pub const FOLDER_DEPTH: usize = 3;
+
+/// What one walk over the scanned folders found.
+#[derive(Default)]
+pub struct Walk {
+    /// Artifact folders (not measured yet) and their kind.
+    pub artifacts: Vec<(PathBuf, String)>,
+    /// Toolchain pin files (see `PIN_FILES`).
+    pub pins: Vec<PathBuf>,
+    /// Bytes of plain files under each folder up to `FOLDER_DEPTH` levels
+    /// down, artifacts and hidden folders not included. Only with `sizes`.
+    pub folders: HashMap<PathBuf, u64>,
+}
+
 /// Walk `roots` and return every artifact folder found (without measuring).
 pub fn find_artifacts(
     roots: &[PathBuf],
@@ -53,27 +80,50 @@ pub fn find_artifacts(
     custom: &[CustomRule],
     progress: &(dyn Fn(&str) + Sync),
 ) -> Vec<(PathBuf, String)> {
-    let mut found = Vec::new();
+    walk(roots, home, custom, false, progress).artifacts
+}
+
+/// Walk `roots` once: artifact folders, toolchain pins and (with `sizes`)
+/// folder sizes.
+pub fn walk(
+    roots: &[PathBuf],
+    home: &Path,
+    custom: &[CustomRule],
+    sizes: bool,
+    progress: &(dyn Fn(&str) + Sync),
+) -> Walk {
+    let mut w = Walk::default();
     let mut visited: u64 = 0;
     for root in roots {
         let mut it = WalkDir::new(root).follow_links(false).into_iter();
         while let Some(entry) = it.next() {
             let Ok(entry) = entry else { continue };
-            if !entry.file_type().is_dir() || entry.depth() == 0 {
+            if entry.depth() == 0 {
+                continue;
+            }
+            if !entry.file_type().is_dir() {
+                let name = entry.file_name().to_string_lossy();
+                if PIN_FILES.contains(&name.as_ref()) {
+                    w.pins.push(entry.path().to_path_buf());
+                }
+                if sizes && entry.depth() > 1 {
+                    let bytes = entry.metadata().map(|m| disk_bytes(&m)).unwrap_or(0);
+                    add_to_parents(&mut w.folders, entry.path(), entry.depth(), bytes);
+                }
                 continue;
             }
             visited += 1;
             if visited.is_multiple_of(500) {
                 progress(&format!(
                     "Scanning… {visited} folders, {} found",
-                    found.len()
+                    w.artifacts.len()
                 ));
             }
             let name = entry.file_name().to_string_lossy();
             let path = entry.path();
             if let Some(parent) = path.parent() {
                 if let Some(kind) = match_rule(&name, parent, custom) {
-                    found.push((path.to_path_buf(), kind));
+                    w.artifacts.push((path.to_path_buf(), kind));
                     it.skip_current_dir();
                     continue;
                 }
@@ -83,9 +133,41 @@ pub fn find_artifacts(
             }
         }
     }
-    found.sort();
-    found.dedup_by(|a, b| a.0 == b.0);
-    found
+    w.artifacts.sort();
+    w.artifacts.dedup_by(|a, b| a.0 == b.0);
+    w
+}
+
+/// Add `bytes` to the folders above `path` (at `depth` below a scanned
+/// folder) that are at most `FOLDER_DEPTH` levels down.
+pub fn add_to_parents(folders: &mut HashMap<PathBuf, u64>, path: &Path, depth: usize, bytes: u64) {
+    let mut dir = path.parent();
+    let mut d = depth - 1;
+    while let Some(p) = dir {
+        if d == 0 {
+            break;
+        }
+        if d <= FOLDER_DEPTH {
+            match folders.get_mut(p) {
+                Some(v) => *v += bytes,
+                None => {
+                    folders.insert(p.to_path_buf(), bytes);
+                }
+            }
+        }
+        dir = p.parent();
+        d -= 1;
+    }
+}
+
+fn disk_bytes(m: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        m.blocks() * 512
+    }
+    #[cfg(not(unix))]
+    m.len()
 }
 
 fn project_mtime(project: &Path) -> Option<SystemTime> {
@@ -202,6 +284,28 @@ mod tests {
                 (PathBuf::from("web/node_modules"), "Node"),
             ]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn walk_finds_pins_and_folder_sizes() {
+        let root = tmp("walk");
+        fs::create_dir_all(root.join("app/src/deep/er")).unwrap();
+        fs::write(root.join("app/.nvmrc"), "18\n").unwrap();
+        fs::write(root.join("app/src/a.txt"), vec![1u8; 10_000]).unwrap();
+        fs::write(root.join("app/src/deep/er/b.txt"), vec![1u8; 10_000]).unwrap();
+        let w = walk(
+            std::slice::from_ref(&root),
+            Path::new("/nonexistent"),
+            &[],
+            true,
+            &|_| {},
+        );
+        assert_eq!(w.pins, vec![root.join("app/.nvmrc")]);
+        let app = w.folders[&root.join("app")];
+        let src = w.folders[&root.join("app/src")];
+        assert!(app >= 20_000 && src >= 20_000 && app >= src);
+        assert!(!w.folders.contains_key(&root.join("app/src/deep/er")));
         fs::remove_dir_all(root).unwrap();
     }
 

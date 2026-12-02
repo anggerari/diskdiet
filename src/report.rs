@@ -112,6 +112,8 @@ const ORDER: &[Category] = &[
     Category::Dupes,
     Category::Apps,
     Category::Personal,
+    Category::Vms,
+    Category::Files,
 ];
 
 /// One table row: label, kind, size, age, pre-selected.
