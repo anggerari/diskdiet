@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.0-beta.8](https://github.com/anggerari/diskdiet/compare/v0.1.0-beta.7...v0.1.0-beta.8) (2026-12-02)
+
+
+### Features
+
+* archive old projects to .tar.zst (diskdiet archive / unarchive), undoable ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+* clean log files and crash reports older than 30 days ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+* clean safe items before the disk fills up (clean_before_full) ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+* find installers whose app is already installed (--installers) ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+* find old screenshots and screen recordings (--screenshots) ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+* find similar photos (diskdiet dupes --similar) ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+* find virtual machines not started in a while (--vms), with notes for UTM, OrbStack and Docker.raw ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+* list old toolchain versions (nvm, fnm, pyenv, rustup, goenv, gvm, SDKMAN!) and keep the default and pinned ones ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+* MCP server for AI assistants (diskdiet mcp) ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+* Raycast extension ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+* show which folders grew since an earlier scan (diskdiet diff) ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+
+
+### Bug Fixes
+
+* **release:** build both Mac targets on one runner, fall back to Intel when no runner is free, check assets before updating the tap ([65b958d](https://github.com/anggerari/diskdiet/commit/65b958da5936b68c40ab60c9314367561910cd4b))
+
 ## [0.1.0-beta.7](https://github.com/anggerari/diskdiet/compare/v0.1.0-beta.6...v0.1.0-beta.7) (2026-12-01)
 
 
