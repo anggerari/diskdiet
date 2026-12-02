@@ -48,6 +48,21 @@ pub struct Config {
     pub dupes_min_size: Option<String>,
     /// Folders searched for duplicate files.
     pub dupes_paths: Vec<String>,
+    /// Similar photos: largest difference (0-64) between two photos' hashes. Default 5.
+    pub similar_distance: Option<u32>,
+    /// Virtual machines not started for this many days are listed. Default 30.
+    pub vm_unused_days: Option<u32>,
+    /// Look for installers in Downloads whose app is installed. Default false.
+    pub installers: bool,
+    /// Look for old screenshots and screen recordings. Default false.
+    pub screenshots: bool,
+    /// Screenshots older than this many days are listed. Default 30.
+    pub screenshots_days: Option<u32>,
+    /// Where `diskdiet archive` writes archives. Default: next to the project.
+    pub archive_dir: Option<String>,
+    /// When the disk will be full within this long (e.g. "7d"), the alert job
+    /// cleans what `clean --yes` would. Off by default.
+    pub clean_before_full: Option<String>,
     /// Extra artifact rules.
     pub rules: Vec<CustomRule>,
     /// Per-project rules.
@@ -148,6 +163,28 @@ pub const TEMPLATE: &str = r#"# diskdiet config (beta)
 # Duplicate files: where to look and the smallest file worth it.
 # dupes_paths = ["~/Downloads", "~/Desktop", "~/Documents", "~/Pictures", "~/Movies"]
 # dupes_min_size = "1MB"
+
+# Similar photos (`diskdiet dupes --similar`): how different two photos may
+# be and still count as the same shot: 0 means identical, 64 anything.
+# similar_distance = 5
+
+# Virtual machines (`--vms`) not started for this many days are listed.
+# vm_unused_days = 30
+
+# Old installers in Downloads whose app is installed (`--installers`), and old
+# screenshots and screen recordings (`--screenshots`). macOS may ask for
+# permission to read Downloads and Desktop the first time. Never used by
+# `clean --yes` or the background service.
+# installers = false
+# screenshots = false
+# screenshots_days = 30
+
+# `diskdiet archive`: where to write <project>.tar.zst (default: next to it).
+# archive_dir = "~/Archives"
+
+# Let the low-space alert job clean what `clean --yes` would when the disk
+# will be full within this long.
+# clean_before_full = "7d"
 
 # Per-project rules. `path` is a project, a folder of projects, or a pattern.
 # [[project]]
@@ -264,6 +301,20 @@ pub fn add_to_list(home: &Path, key: &str, value: &str) -> Result<bool> {
 pub fn set_bool(home: &Path, key: &str, value: bool) -> Result<()> {
     edit_config(home, |doc| {
         doc[key] = toml_edit::value(value);
+        true
+    })
+    .map(|_| ())
+}
+
+/// Set a string key, or remove it with None, keeping the rest of the file.
+pub fn set_str(home: &Path, key: &str, value: Option<&str>) -> Result<()> {
+    edit_config(home, |doc| {
+        match value {
+            Some(v) => doc[key] = toml_edit::value(v),
+            None => {
+                doc.remove(key);
+            }
+        }
         true
     })
     .map(|_| ())
@@ -391,6 +442,13 @@ mod tests {
             protected = ["~/code/keep"]
             exclude = ["vendor-lock"]
             trash = true
+            similar_distance = 4
+            vm_unused_days = 60
+            installers = true
+            screenshots = true
+            screenshots_days = 14
+            archive_dir = "~/Archives"
+            clean_before_full = "7d"
             [[rules]]
             dir = "dist"
             markers = ["vite.config.ts"]
@@ -398,7 +456,8 @@ mod tests {
         )
         .unwrap();
         let home = Path::new("/home/u");
-        assert!(c.trash);
+        assert!(c.trash && c.installers && c.screenshots);
+        assert_eq!(c.clean_before_full.as_deref(), Some("7d"));
         assert_eq!(c.rules[0].kind, "custom");
         assert!(c.is_protected(Path::new("/home/u/code/keep/node_modules"), home));
         assert!(c.is_protected(Path::new("/x/vendor-lock/node_modules"), home));

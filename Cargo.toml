@@ -47,6 +47,11 @@ eframe = { version = "0.37", optional = true }
 egui_extras = { version = "0.37", optional = true }
 toml_edit = "0.25"
 blake3 = "1"
+# `diskdiet archive`: <project>.tar.zst
+tar = { version = "0.4", default-features = false }
+zstd = { version = "0.13", default-features = false }
+# Similar photos (dHash). JPEG and PNG only.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already pulled in by `trash`; used directly to learn where trashed items land

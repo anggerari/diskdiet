@@ -72,6 +72,9 @@ enum Cmd {
         /// Only list the sets of copies; don't offer to delete
         #[arg(long)]
         list: bool,
+        /// Also find similar photos (JPEG, PNG): resized or re-saved copies of the same shot
+        #[arg(long)]
+        similar: bool,
         #[command(flatten)]
         clean: CleanFlags,
     },
@@ -115,6 +118,30 @@ enum Cmd {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Show which folders grew or shrank since an earlier scan
+    Diff {
+        /// Compare with the newest scan at least this old
+        #[arg(long, default_value = "7d", value_parser = parse_duration)]
+        since: Duration,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pack a project into <name>.tar.zst (without build output), check it, then remove the folder
+    Archive {
+        /// The project folder
+        path: PathBuf,
+        /// Don't ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Unpack a <name>.tar.zst made by `diskdiet archive` next to it, then remove it
+    Unarchive {
+        /// The .tar.zst file
+        file: PathBuf,
+    },
+    /// Run as an MCP server on stdin/stdout (for AI assistants)
+    Mcp,
     /// Show how much space diskdiet has freed so far
     Stats {
         /// Print machine-readable JSON
@@ -173,6 +200,15 @@ struct Filters {
     /// Also list iOS backups, Mail and Messages attachments and Time Machine snapshots (macOS)
     #[arg(long)]
     personal: bool,
+    /// Also list virtual machines you haven't started in a while
+    #[arg(long)]
+    vms: bool,
+    /// Also list installers in Downloads whose app is installed (macOS may ask for permission)
+    #[arg(long)]
+    installers: bool,
+    /// Also list old screenshots and screen recordings (macOS may ask for permission)
+    #[arg(long)]
+    screenshots: bool,
 }
 
 #[derive(Args, Clone, Default)]
@@ -240,6 +276,9 @@ enum ServiceCmd {
         /// How often to check free space
         #[arg(long, default_value = "1h", value_parser = parse_duration)]
         alert_every: Duration,
+        /// Clean what `clean --yes` would when the disk will be full within this long (e.g. 7d)
+        #[arg(long)]
+        clean_before_full: Option<String>,
     },
     /// Remove the scheduled jobs
     Uninstall,
@@ -293,6 +332,9 @@ impl Filters {
         o.apps = self.apps;
         o.dupes = self.dupes;
         o.personal = self.personal;
+        o.vms = self.vms;
+        o.installers = self.installers || cfg.installers;
+        o.screenshots = self.screenshots || cfg.screenshots;
         Ok(o)
     }
 }
@@ -305,6 +347,7 @@ fn gather_scan(opts: &Options, cfg: &Config, home: &Path) -> engine::Scan {
     let pb = spinner();
     let mut scan = engine::gather(opts, cfg, home, &|m| pb.set_message(m.to_string()));
     pb.finish_and_clear();
+    diskdiet::diff::save(&scan.folders);
     for w in std::mem::take(&mut scan.warnings) {
         eprintln!("  {} {w}", style("warning:").yellow());
     }
@@ -464,8 +507,16 @@ fn confirm(prompt: &str) -> Result<bool> {
     ))
 }
 
-fn run_clean(title: &str, opts: Options, cfg: &Config, home: &Path, f: CleanFlags) -> Result<()> {
+/// Returns the bytes freed or moved to the Trash.
+fn run_clean(title: &str, opts: Options, cfg: &Config, home: &Path, f: CleanFlags) -> Result<u64> {
     let started = Instant::now();
+    let mut opts = opts;
+    if f.yes || f.dry_run {
+        // Nothing they find is ever removed automatically, and they read
+        // folders macOS asks permission for: don't look.
+        opts.installers = false;
+        opts.screenshots = false;
+    }
     if f.yes {
         println!(
             "diskdiet {} run at unix time {}",
@@ -479,7 +530,7 @@ fn run_clean(title: &str, opts: Options, cfg: &Config, home: &Path, f: CleanFlag
     header(title, home, &items);
     if items.is_empty() {
         println!("Nothing to clean. Your storage is already lean 🥗");
-        return Ok(());
+        return Ok(0);
     }
 
     let policy = AutoPolicy {
@@ -498,7 +549,7 @@ fn run_clean(title: &str, opts: Options, cfg: &Config, home: &Path, f: CleanFlag
         println!();
         if f.dry_run {
             println!("Dry run: nothing was deleted.");
-            return Ok(());
+            return Ok(0);
         }
         items.iter().filter(|i| i.auto_selected(policy)).collect()
     } else {
@@ -513,7 +564,7 @@ fn run_clean(title: &str, opts: Options, cfg: &Config, home: &Path, f: CleanFlag
         };
         if picked.is_none() {
             println!("Cancelled. Nothing was deleted.");
-            return Ok(());
+            return Ok(0);
         }
         let chosen: Vec<&Item> = items
             .iter()
@@ -523,7 +574,7 @@ fn run_clean(title: &str, opts: Options, cfg: &Config, home: &Path, f: CleanFlag
             .collect();
         if chosen.is_empty() {
             println!("Nothing selected. Nothing was deleted.");
-            return Ok(());
+            return Ok(0);
         }
         let bytes: u64 = chosen.iter().map(|i| i.size).sum();
         println!();
@@ -534,7 +585,7 @@ fn run_clean(title: &str, opts: Options, cfg: &Config, home: &Path, f: CleanFlag
             human_bytes(bytes)
         ))? {
             println!("Cancelled. Nothing was deleted.");
-            return Ok(());
+            return Ok(0);
         }
         chosen
     };
@@ -626,7 +677,7 @@ fn run_clean(title: &str, opts: Options, cfg: &Config, home: &Path, f: CleanFlag
     if f.yes {
         println!("  Took {:.1}s", started.elapsed().as_secs_f64());
     }
-    Ok(())
+    Ok(total)
 }
 
 /// Background cleans only notify when they made a real difference.
@@ -645,7 +696,7 @@ fn cmd_clean(filters: Filters, f: CleanFlags) -> Result<()> {
     let home = home()?;
     let cfg = Config::load(&home)?;
     let opts = filters.options(&cfg, &home)?;
-    run_clean("clean", opts, &cfg, &home, f)
+    run_clean("clean", opts, &cfg, &home, f).map(|_| ())
 }
 
 fn cmd_big(paths: Vec<PathBuf>, min_size: Option<u64>, f: CleanFlags) -> Result<()> {
@@ -659,7 +710,7 @@ fn cmd_big(paths: Vec<PathBuf>, min_size: Option<u64>, f: CleanFlags) -> Result<
     if let Some(m) = min_size {
         opts.big_min_size = m;
     }
-    run_clean("big files", opts, &cfg, &home, f)
+    run_clean("big files", opts, &cfg, &home, f).map(|_| ())
 }
 
 fn cmd_docker(prune: bool, f: CleanFlags) -> Result<()> {
@@ -673,7 +724,7 @@ fn cmd_docker(prune: bool, f: CleanFlags) -> Result<()> {
         let mut opts = Options::from_config(&cfg, &home);
         only(&mut opts, false, false, true, false);
         opts.min_size = 0;
-        let res = run_clean("docker", opts, &cfg, &home, f);
+        let res = run_clean("docker", opts, &cfg, &home, f).map(|_| ());
         if let Some(d) = &disk {
             print_docker_disk(d);
         }
@@ -713,12 +764,19 @@ fn cmd_docker(prune: bool, f: CleanFlags) -> Result<()> {
     Ok(())
 }
 
-fn cmd_dupes(paths: Vec<PathBuf>, min_size: Option<u64>, list: bool, f: CleanFlags) -> Result<()> {
+fn cmd_dupes(
+    paths: Vec<PathBuf>,
+    min_size: Option<u64>,
+    list: bool,
+    similar: bool,
+    f: CleanFlags,
+) -> Result<()> {
     let home = home()?;
     let cfg = Config::load(&home)?;
     let mut opts = Options::from_config(&cfg, &home);
     only(&mut opts, false, false, false, false);
     opts.dupes = true;
+    opts.similar = similar;
     if !paths.is_empty() {
         opts.dupes_paths = paths;
     }
@@ -728,7 +786,20 @@ fn cmd_dupes(paths: Vec<PathBuf>, min_size: Option<u64>, list: bool, f: CleanFla
     if list {
         let pb = spinner();
         pb.set_message("Looking for duplicate files…");
-        let sets = diskdiet::dupes::find(&opts.dupes_paths, opts.dupes_min_size);
+        let mut sets = diskdiet::dupes::find(&opts.dupes_paths, opts.dupes_min_size);
+        if similar {
+            pb.set_message("Looking for similar photos…");
+            let exact = sets
+                .iter()
+                .flat_map(|s| s.files.iter().map(|f| f.path.clone()))
+                .collect();
+            sets.extend(diskdiet::dupes::similar(
+                &opts.dupes_paths,
+                opts.dupes_min_size,
+                opts.similar_distance,
+                &exact,
+            ));
+        }
         pb.finish_and_clear();
         if sets.is_empty() {
             println!("No duplicate files found.");
@@ -736,8 +807,9 @@ fn cmd_dupes(paths: Vec<PathBuf>, min_size: Option<u64>, list: bool, f: CleanFla
         }
         let wasted: u64 = sets.iter().map(|s| s.wasted()).sum();
         println!(
-            "{} set(s) of identical files, {} in extra copies.\n",
+            "{} set(s) of identical files{}, {} in extra copies.\n",
             sets.len(),
+            if similar { " or similar photos" } else { "" },
             style(human_bytes(wasted)).bold()
         );
         for s in &sets {
@@ -753,7 +825,7 @@ fn cmd_dupes(paths: Vec<PathBuf>, min_size: Option<u64>, list: bool, f: CleanFla
         }
         return Ok(());
     }
-    run_clean("duplicates", opts, &cfg, &home, f)
+    run_clean("duplicates", opts, &cfg, &home, f).map(|_| ())
 }
 
 fn cmd_report(
@@ -830,6 +902,209 @@ fn cmd_alert(below: u64, no_notify: bool) -> Result<()> {
             human_bytes(below)
         ),
     }
+    clean_before_full(&home, below, !no_notify)
+}
+
+/// `clean_before_full`: when the disk will be full sooner than that, clean
+/// what `clean --yes` would (with the clean job's settings, else caches
+/// only) and say what happened. At most once a day.
+fn clean_before_full(home: &Path, below: u64, send: bool) -> Result<()> {
+    let cfg = Config::load(home)?;
+    let Some(window) = cfg.clean_before_full.as_deref() else {
+        return Ok(());
+    };
+    let window = parse_duration(window).map_err(anyhow::Error::msg)?;
+    let samples = diskdiet::forecast::load();
+    let recent = diskdiet::forecast::recent(&samples, 30, now_secs());
+    let Some(days) = diskdiet::forecast::forecast(&recent, below).and_then(|f| f.days_left) else {
+        return Ok(());
+    };
+    if days * 86_400.0 > window.as_secs_f64() {
+        return Ok(());
+    }
+    let marker = dirs::data_dir().map(|d| d.join("diskdiet/before-full"));
+    let last: u64 = marker
+        .as_ref()
+        .and_then(|m| std::fs::read_to_string(m).ok())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if now_secs().saturating_sub(last) < 86_400 {
+        return Ok(());
+    }
+    if let Some(m) = &marker {
+        let _ = std::fs::create_dir_all(m.parent().unwrap_or(Path::new(".")));
+        let _ = std::fs::write(m, now_secs().to_string());
+    }
+    let when = diskdiet::forecast::describe_days(days);
+    println!("Disk full in {when}: cleaning what is safe to clean.");
+    let mut opts = Options::from_config(&cfg, home);
+    let mut trash = cfg.trash;
+    match service::read(home, "clean").and_then(|j| service::CleanPlan::from_args(&j.args, j.every))
+    {
+        Some(plan) => {
+            opts.paths = plan.paths;
+            opts.older_than = parse_duration(&plan.older_than).ok();
+            opts.docker = plan.docker;
+            opts.caches = plan.caches;
+            opts.projects = !opts.paths.is_empty();
+            trash |= plan.trash;
+        }
+        // No clean job: caches only, so nothing walks your folders.
+        None => {
+            opts.projects = false;
+            opts.docker = false;
+        }
+    }
+    let flags = CleanFlags {
+        yes: true,
+        trash,
+        ..Default::default()
+    };
+    let total = run_clean("clean before full", opts, &cfg, home, flags)?;
+    if send {
+        let _ = if total > 0 {
+            alert::notify(
+                &format!("Disk Diet cleaned {}", human_bytes(total)),
+                &format!("Your disk was on track to be full in {when}."),
+            )
+        } else {
+            alert::notify(
+                &format!("Disk Diet: disk full in {when}"),
+                "Nothing was safe to clean automatically. Open Disk Diet to pick what to remove.",
+            )
+        };
+    }
+    Ok(())
+}
+
+fn cmd_diff(since: Duration, json: bool) -> Result<()> {
+    let days = since.as_secs() / 86_400;
+    let snaps = diskdiet::diff::load();
+    let picked = diskdiet::diff::pick(&snaps, days);
+    let changes = picked
+        .map(|(a, b)| diskdiet::diff::diff(a, b))
+        .unwrap_or_default();
+    if json {
+        let out = serde_json::json!({
+            "since_days": days,
+            "from": picked.map(|(a, _)| a.at),
+            "to": picked.map(|(_, b)| b.at),
+            "folders": changes,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    let Some((from, to)) = picked else {
+        println!(
+            "Not enough history yet: needs scans on at least two days (`diskdiet scan` saves one)."
+        );
+        return Ok(());
+    };
+    let home = home()?;
+    println!();
+    println!(
+        "{} {}",
+        style("diskdiet diff").bold(),
+        style(format!(
+            "· {} → {}",
+            diskdiet::util::date_string(from.at),
+            diskdiet::util::date_string(to.at)
+        ))
+        .dim()
+    );
+    if changes.is_empty() {
+        println!("  Nothing changed in the folders scanned both times.");
+    }
+    for c in diskdiet::diff::collapse(changes).iter().take(30) {
+        let sign = if c.change >= 0 { "+" } else { "-" };
+        let amount = format!("{sign}{}", human_bytes(c.change.unsigned_abs()));
+        let amount = if c.change >= 0 {
+            style(amount).yellow()
+        } else {
+            style(amount).green()
+        };
+        println!(
+            "  {:>11}  {}  {}",
+            amount,
+            diskdiet::util::pretty_path(&c.path, &home),
+            style(format!(
+                "{} → {}",
+                human_bytes(c.before),
+                human_bytes(c.after)
+            ))
+            .dim()
+        );
+    }
+    println!();
+    Ok(())
+}
+
+fn cmd_archive(path: PathBuf, yes: bool) -> Result<()> {
+    let home = home()?;
+    let cfg = Config::load(&home)?;
+    let project = path
+        .canonicalize()
+        .with_context(|| format!("path not found: {}", path.display()))?;
+    if cfg.is_protected(&project, &home) {
+        bail!("{} is protected in your config", project.display());
+    }
+    let out_dir = cfg
+        .archive_dir
+        .as_deref()
+        .map(|d| diskdiet::util::expand_tilde(d, &home));
+    let dest = diskdiet::archive::archive_path(&project, out_dir.as_deref())
+        .context("can't name the archive")?;
+    let before = diskdiet::util::dir_size(&project);
+    println!(
+        "  Pack {} ({}) into {}, check it, then remove the folder.",
+        diskdiet::util::pretty_path(&project, &home),
+        human_bytes(before),
+        diskdiet::util::pretty_path(&dest, &home)
+    );
+    if !yes {
+        if !io::stdin().is_terminal() {
+            bail!("not running in a terminal; pass --yes to archive without asking");
+        }
+        if !confirm("Continue?")? {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+    let packed = diskdiet::archive::archive(&project, out_dir.as_deref(), &cfg.rules)?;
+    let size = std::fs::metadata(&packed.archive)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let freed = before.saturating_sub(size);
+    let _ = stats::record(freed, 0, 1, "archive");
+    if let Err(e) = undo::record_archive(&packed.archive, &project, before) {
+        eprintln!(
+            "  {} couldn't save undo info: {e:#}",
+            style("warning:").yellow()
+        );
+    }
+    println!(
+        "  {} {} files in {} ({}), freed ~{}. {} unpacks it.",
+        style("Done!").green().bold(),
+        packed.files,
+        diskdiet::util::pretty_path(&packed.archive, &home),
+        human_bytes(size),
+        style(human_bytes(freed)).bold(),
+        style("diskdiet undo").cyan()
+    );
+    Ok(())
+}
+
+fn cmd_unarchive(file: PathBuf) -> Result<()> {
+    let file = file
+        .canonicalize()
+        .with_context(|| format!("not found: {}", file.display()))?;
+    let dest = file.parent().context("no parent folder")?;
+    let target = diskdiet::archive::unpack(&file, dest)?;
+    println!(
+        "  {} unpacked {}",
+        style("Done!").green().bold(),
+        target.display()
+    );
     Ok(())
 }
 
@@ -857,7 +1132,7 @@ fn cmd_undo(list: bool, id: Option<u64>, yes: bool) -> Result<()> {
             "id", "when", "size", "items"
         );
         for c in cleans {
-            let left = c.pending().count();
+            let left = c.pending().count() + c.pending_archives().count();
             let status = if left == 0 {
                 style("restored or gone".to_string()).dim()
             } else {
@@ -899,8 +1174,7 @@ fn cmd_undo(list: bool, id: Option<u64>, yes: bool) -> Result<()> {
         println!("Everything from that clean is already back (or gone from the Trash).");
         return Ok(());
     }
-    let mut labels: Vec<&str> = clean.pending().map(|e| e.label.as_str()).collect();
-    labels.dedup();
+    let labels = clean.pending_labels();
     println!();
     println!(
         "{} {}",
@@ -1047,6 +1321,7 @@ fn cmd_service(action: ServiceCmd) -> Result<()> {
             trash,
             alert_below,
             alert_every,
+            clean_before_full,
         } => {
             parse_duration(&older_than).map_err(anyhow::Error::msg)?;
             let paths = if paths.is_empty() {
@@ -1071,6 +1346,16 @@ fn cmd_service(action: ServiceCmd) -> Result<()> {
                 notify: true,
             };
             service::install(&home, &plan.job())?;
+            if let Some(d) = &clean_before_full {
+                parse_duration(d).map_err(anyhow::Error::msg)?;
+                config::set_str(&home, "clean_before_full", Some(d))?;
+            }
+            // Cleaning before full runs from the alert job: make sure there is one.
+            let alert_below = match (alert_below, &clean_before_full) {
+                (Some(b), _) => Some(b),
+                (None, Some(_)) if service::read(&home, "alert").is_none() => Some("20GB".into()),
+                _ => None,
+            };
             if let Some(below) = alert_below {
                 parse_size(&below).map_err(anyhow::Error::msg)?;
                 service::install(
@@ -1105,8 +1390,9 @@ fn main() {
             paths,
             min_size,
             list,
+            similar,
             clean,
-        } => cmd_dupes(paths, min_size, list, clean),
+        } => cmd_dupes(paths, min_size, list, similar, clean),
         Cmd::Report {
             filters,
             format,
@@ -1116,6 +1402,12 @@ fn main() {
         Cmd::Watch { path } => cmd_watch(path),
         Cmd::Alert { below, no_notify } => cmd_alert(below, no_notify),
         Cmd::Undo { list, id, yes } => cmd_undo(list, id, yes),
+        Cmd::Diff { since, json } => cmd_diff(since, json),
+        Cmd::Archive { path, yes } => cmd_archive(path, yes),
+        Cmd::Unarchive { file } => cmd_unarchive(file),
+        Cmd::Mcp => {
+            home().and_then(|h| diskdiet::mcp::serve(&h, io::stdin().lock(), io::stdout().lock()))
+        }
         Cmd::Stats { json } => cmd_stats(json),
         Cmd::Config { action } => cmd_config(action),
         Cmd::Service { action } => cmd_service(action),

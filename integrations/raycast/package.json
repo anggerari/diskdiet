@@ -1,0 +1,43 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "diskdiet",
+  "title": "Disk Diet",
+  "description": "Free space at a glance, and clean what diskdiet says is safe.",
+  "icon": "icon.png",
+  "author": "anggerari",
+  "license": "MIT",
+  "categories": ["System"],
+  "platforms": ["macOS"],
+  "commands": [
+    {
+      "name": "disk-space",
+      "title": "Disk Space",
+      "subtitle": "Disk Diet",
+      "description": "Free space, what can be reclaimed and when the disk runs low, in the menu bar.",
+      "mode": "menu-bar",
+      "interval": "30m"
+    },
+    {
+      "name": "clean-safe-items",
+      "title": "Clean Safe Items",
+      "subtitle": "Disk Diet",
+      "description": "Move what `diskdiet clean --yes` would remove to the Trash, after asking.",
+      "mode": "no-view"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^1.100.0",
+    "@raycast/utils": "^2.0.0"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^2.0.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "typescript": "^5.8.0"
+  },
+  "scripts": {
+    "build": "ray build",
+    "dev": "ray develop",
+    "lint": "ray lint"
+  }
+}

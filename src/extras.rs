@@ -37,12 +37,18 @@ pub enum Group {
     Personal,
     /// Merged git worktrees and branches.
     Git,
+    /// Virtual machines and VM disk files.
+    Vm,
+    /// Old installers and screenshots.
+    Files,
 }
 
 #[derive(Clone, Debug)]
 pub enum Action {
     /// Delete these files or folders.
     Remove(Vec<PathBuf>),
+    /// Move these to the Trash, even when the clean deletes permanently.
+    Trash(Vec<PathBuf>),
     /// Empty these folders but keep them.
     Contents(Vec<PathBuf>),
     /// `ollama rm <name>` when Ollama is installed, else remove the manifest
@@ -103,7 +109,9 @@ impl Extra {
             Group::Tool if self.history => "AI history".into(),
             Group::Tool => "AI tool".into(),
             Group::Dupe => "duplicate".into(),
-            Group::Dev | Group::App | Group::Personal | Group::Git => self.tool.into(),
+            Group::Dev | Group::App | Group::Personal | Group::Git | Group::Vm | Group::Files => {
+                self.tool.into()
+            }
         }
     }
 
@@ -1151,6 +1159,10 @@ pub fn delete(e: &Extra, trash: bool, moved: &mut Vec<Trashed>) -> Result<Remove
                 }
             }
             Ok(Removed::Freed)
+        }
+        Action::Trash(paths) => {
+            trashcan::move_to_trash(paths, moved)?;
+            Ok(Removed::Trashed)
         }
         Action::Contents(dirs) => {
             for d in dirs {

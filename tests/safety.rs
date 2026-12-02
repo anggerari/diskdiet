@@ -532,3 +532,252 @@ fn rows_diskdiet_only_shows_can_never_be_removed() {
     assert_eq!(out.errors.len(), 1);
     assert!(file.exists());
 }
+
+// ───────────────────────────── beta.8 finders ─────────────────────────────
+
+fn age(p: &Path, days: u64) {
+    let t = SystemTime::now() - Duration::from_secs(days * 86_400);
+    let f = fs::File::options()
+        .write(true)
+        .open(p)
+        .or_else(|_| fs::File::open(p))
+        .unwrap();
+    f.set_modified(t).unwrap();
+}
+
+/// Run the CLI against a fake home, never touching Docker or Homebrew.
+fn cli(home: &Path, args: &[&str], stdin: Option<&str>) -> std::process::Output {
+    use std::io::Write;
+    let mut c = Command::new(env!("CARGO_BIN_EXE_diskdiet"));
+    c.args(args)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("DOCKER_HOST", "unix:///nonexistent")
+        .env("DISKDIET_NO_BREW", "1")
+        .env("DISKDIET_APP_DIRS", home.join("Applications"))
+        .env("DISKDIET_SCREENSHOT_DIR", home.join("Shots"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    if let Some(s) = stdin {
+        child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
+    }
+    drop(child.stdin.take());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn pinned_and_default_toolchains_are_kept() {
+    let s = Sandbox::new("toolchains");
+    for v in [
+        "NVM_DIR",
+        "PYENV_ROOT",
+        "RUSTUP_HOME",
+        "GOENV_ROOT",
+        "GVM_ROOT",
+        "SDKMAN_DIR",
+        "FNM_DIR",
+    ] {
+        std::env::remove_var(v);
+    }
+    for v in ["v18.20.1", "v20.11.0", "v22.1.0"] {
+        s.file(&format!(".nvm/versions/node/{v}/bin/node"), 100);
+    }
+    s.file(".nvm/alias/default", 0);
+    fs::write(s.path(".nvm/alias/default"), "22\n").unwrap();
+    for t in [
+        "stable-aarch64-apple-darwin",
+        "1.75.0-aarch64-apple-darwin",
+        "1.70.0-aarch64-apple-darwin",
+    ] {
+        s.file(&format!(".rustup/toolchains/{t}/bin/rustc"), 100);
+    }
+    fs::write(
+        s.path(".rustup/settings.toml"),
+        "default_toolchain = \"stable-aarch64-apple-darwin\"\n",
+    )
+    .unwrap();
+    s.file("code/app/.nvmrc", 0);
+    fs::write(s.path("code/app/.nvmrc"), "18\n").unwrap();
+    s.file("code/crate/rust-toolchain.toml", 0);
+    fs::write(
+        s.path("code/crate/rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.75.0\"\n",
+    )
+    .unwrap();
+    let walk = diskdiet::scan::walk(&[s.path("code")], &s.0, &[], false, &|_| {});
+    let rows = diskdiet::toolchains::find(&s.0, &diskdiet::toolchains::read_pins(&walk.pins));
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&"Node v20.11.0"));
+    assert!(names.contains(&"Rust 1.70.0-aarch64-apple-darwin"));
+    assert!(rows.iter().all(|r| !r.selected && !r.auto));
+}
+
+#[test]
+fn archive_is_checked_before_the_original_goes_and_refused_when_dirty() {
+    use diskdiet::archive;
+    let s = Sandbox::new("archive");
+    let p = s.path("old-app");
+    s.file("old-app/src/main.rs", 3000);
+    s.file("old-app/README.md", 10);
+
+    // A damaged archive fails the check.
+    let dest = s.path("check.tar.zst");
+    let packed = archive::pack(&p, &dest, &[]).unwrap();
+    archive::verify(&packed).unwrap();
+    let bytes = fs::read(&dest).unwrap();
+    fs::write(&dest, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(archive::verify(&packed).is_err());
+    fs::remove_file(&dest).unwrap();
+
+    // An archive that can't be written leaves the project alone.
+    fs::write(s.path("old-app.tar.zst"), "in the way").unwrap();
+    assert!(archive::archive(&p, None, &[]).is_err());
+    assert!(p.join("src/main.rs").exists());
+    fs::remove_file(s.path("old-app.tar.zst")).unwrap();
+
+    // Uncommitted changes: refused, nothing written, nothing removed.
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&p)
+            .args(args)
+            .output()
+            .unwrap();
+    };
+    git(&["init", "-q"]);
+    git(&["add", "README.md"]);
+    let err = archive::archive(&p, None, &[]).unwrap_err().to_string();
+    assert!(err.contains("uncommitted"), "{err}");
+    assert!(p.join("src/main.rs").exists());
+    assert!(!s.path("old-app.tar.zst").exists());
+    fs::remove_dir_all(p.join(".git")).unwrap();
+
+    // A good archive holds everything, and only then is the folder gone.
+    let packed = archive::archive(&p, None, &[]).unwrap();
+    assert!(!p.exists());
+    assert_eq!(
+        archive::read_back(&packed.archive).unwrap(),
+        (packed.files, packed.bytes)
+    );
+    assert_eq!(packed.files, 2);
+}
+
+#[test]
+fn mcp_clean_refuses_non_default_items_and_dry_run_changes_nothing() {
+    let s = Sandbox::new("mcp");
+    let nm = s.node_project("code/app");
+    let a = s.file("Downloads/a.bin", 2 * 1024 * 1024);
+    fs::copy(&a, s.path("Downloads/a copy.bin")).unwrap();
+    let scan = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"scan","arguments":{"paths":["CODE"],"dupes":true,"no_caches":true,"no_docker":true,"no_ai":true,"no_ai_tools":true,"no_git":true,"min_size":"0B"}}}"#
+        .replace("CODE", s.path("code").to_str().unwrap());
+    let first = format!(
+        "{}\n{scan}\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#
+    );
+    let out = cli(&s.0, &["mcp"], Some(&first));
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let items = lines[1]["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let id_of = |pred: &dyn Fn(&serde_json::Value) -> bool| {
+        items.iter().find(|i| pred(i)).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let dupe = id_of(&|i| i["category"] == "dupes");
+    let project = id_of(&|i| i["category"] == "project");
+
+    let refuse = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"clean","arguments":{{"ids":["{dupe}"],"dry_run":false}}}}}}"#
+    );
+    let dry = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"clean","arguments":{{"ids":["{project}"]}}}}}}"#
+    );
+    let session = format!("{scan}\n{refuse}\n{dry}\n");
+    let out = cli(&s.0, &["mcp"], Some(&session));
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let refused = &lines[1]["result"]["structuredContent"];
+    assert_eq!(refused["refused"][0]["id"], dupe.as_str());
+    assert_eq!(refused["dry_run"], false);
+    assert!(refused.get("cleaned").is_none());
+    let dry = &lines[2]["result"]["structuredContent"];
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["would_clean"].as_array().unwrap().len(), 1);
+    assert!(
+        nm.join("dep/index.js").exists(),
+        "dry run removed something"
+    );
+    assert!(s.path("Downloads/a copy.bin").exists() && a.exists());
+}
+
+#[test]
+fn vms_installers_and_screenshots_are_never_cleaned_automatically() {
+    let s = Sandbox::new("optin");
+    let vm = s.file("Parallels/Old.pvm/disk.hdd", 8192);
+    age(&vm, 400);
+    age(&s.path("Parallels/Old.pvm"), 400);
+    let shot = s.file("Shots/Screenshot 2020-01-02 at 10.11.12.png", 8192);
+    age(&shot, 400);
+    fs::create_dir_all(s.path("Applications/Docker.app/Contents")).unwrap();
+    s.file("Downloads/Docker.dmg", 8192);
+    s.file(".config/diskdiet/config.toml", 0);
+    fs::write(
+        s.path(".config/diskdiet/config.toml"),
+        "installers = true\nscreenshots = true\n",
+    )
+    .unwrap();
+    let only = [
+        "--no-projects",
+        "--no-caches",
+        "--no-docker",
+        "--no-ai",
+        "--no-ai-tools",
+        "--vms",
+        "--min-size",
+        "0B",
+    ];
+
+    let mut args = vec!["scan", "--json"];
+    args.extend(only);
+    let out = cli(&s.0, &args, None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let items = v["items"].as_array().unwrap();
+    let expect = if cfg!(target_os = "macos") { 3 } else { 2 };
+    assert_eq!(items.len(), expect, "{items:?}");
+    assert!(items.iter().all(|i| i["default_selected"] == false));
+    assert_eq!(v["auto_reclaimable"], 0);
+
+    let mut args = vec!["clean", "--dry-run"];
+    args.extend(only);
+    let out = cli(&s.0, &args, None);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for name in ["Docker.dmg", "Screenshots", "Old"] {
+        assert!(
+            !text.contains(name),
+            "--dry-run would remove {name}:\n{text}"
+        );
+    }
+    assert!(vm.exists() && shot.exists());
+}

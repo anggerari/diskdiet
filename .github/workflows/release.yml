@@ -5,18 +5,32 @@ name: Release
 #     Cargo.toml and writes CHANGELOG.md from Conventional Commits
 #     (feat: -> minor, fix: -> patch, feat!: -> major; prerelease while in beta).
 #  2. Merging that PR tags the release and publishes a GitHub (pre)release.
-#  3. The build job then attaches binaries for macOS and Linux.
+#  3. The build jobs then attach binaries for macOS and Linux, and the
+#     Homebrew tap is updated.
+#
+# Run it by hand with "dry_run" to build and package everything without a
+# release: nothing is uploaded and the tap isn't touched; the files are kept
+# as workflow artifacts.
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and package only (no release, no upload, no tap update)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   pull-requests: write
 
+env:
+  GH_TOKEN: ${{ github.token }}
+
 jobs:
   release-please:
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     outputs:
       created: ${{ steps.rp.outputs.release_created }}
@@ -31,72 +45,141 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  build:
+  linux:
     needs: release-please
-    if: needs.release-please.outputs.created == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
+    if: ${{ !cancelled() && (inputs.dry_run || needs.release-please.outputs.created == 'true') }}
+    runs-on: ubuntu-latest
     env:
-      TAG: ${{ needs.release-please.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
+      # The tag to package; a placeholder in a dry run.
+      TAG: ${{ inputs.dry_run && 'v0.0.0-dryrun' || needs.release-please.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - name: Install GUI system libraries
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
-      - run: cargo build --release --locked --features gui,menubar --target ${{ matrix.target }}
-      - name: Package
-        shell: bash
-        run: |
-          set -euo pipefail
-          OUT=dist
-          NAME="diskdiet-${TAG}-${{ matrix.target }}"
-          BIN="target/${{ matrix.target }}/release"
-          mkdir -p "$OUT/$NAME"
-          cp "$BIN/diskdiet" "$BIN/diskdiet-gui" "$BIN/diskdiet-menubar" README.md LICENSE "$OUT/$NAME/"
-          tar -C "$OUT/$NAME" -czf "$OUT/$NAME.tar.gz" .
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            scripts/bundle-macos.sh "$BIN/diskdiet-gui" "$OUT" "${TAG#v}"
-            (cd "$OUT" && ditto -c -k --keepParent "Disk Diet.app" "diskdiet-app-${TAG}-${{ matrix.target }}.zip")
-          fi
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            scripts/package-deb.sh "$BIN" "$OUT" "${TAG#v}" amd64
-          fi
-          cd "$OUT"
-          for f in *.tar.gz *.zip *.deb; do
-            [ -f "$f" ] && shasum -a 256 "$f" > "$f.sha256"
-          done
-          ls -la
+          key: x86_64-unknown-linux-gnu
+      - run: cargo build --release --locked --features gui,menubar --target x86_64-unknown-linux-gnu
+      - run: scripts/package-release.sh x86_64-unknown-linux-gnu "$TAG" dist
       - name: Upload to release
-        shell: bash
+        if: ${{ !inputs.dry_run }}
+        run: gh release upload "$TAG" dist/*.tar.gz dist/*.deb dist/*.sha256 --clobber
+      - name: Keep the files (dry run)
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.*
+
+  # One Mac builds both architectures, so a release waits for one Apple
+  # Silicon runner instead of two.
+  mac:
+    needs: release-please
+    if: ${{ !cancelled() && (inputs.dry_run || needs.release-please.outputs.created == 'true') }}
+    runs-on: macos-15
+    env:
+      # The tag to package; a placeholder in a dry run.
+      TAG: ${{ inputs.dry_run && 'v0.0.0-dryrun' || needs.release-please.outputs.tag }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+      - name: Build and package
         run: |
-          shopt -s nullglob
-          gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.deb dist/*.sha256 --clobber
+          set -eu
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --features gui,menubar --target "$t"
+            scripts/package-release.sh "$t" "$TAG" dist
+          done
+      - name: Upload to release
+        if: ${{ !inputs.dry_run }}
+        run: gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.sha256 --clobber
+      - name: Keep the files (dry run)
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.*
+
+  # When GitHub can't find a free Apple Silicon runner, it cancels the job
+  # after about 15 minutes ("The job was not acquired by Runner of type
+  # hosted even after multiple attempts"), and the job's result is
+  # `cancelled`. Only then build the same two targets on an Intel Mac.
+  # A real build failure (`failure`) doesn't fall back. Note that cancelling
+  # the whole run while `mac` runs also leaves it `cancelled` and starts this.
+  mac-fallback:
+    needs: [release-please, mac]
+    if: ${{ always() && needs.mac.result == 'cancelled' }}
+    runs-on: macos-15-intel
+    env:
+      # The tag to package; a placeholder in a dry run.
+      TAG: ${{ inputs.dry_run && 'v0.0.0-dryrun' || needs.release-please.outputs.tag }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-intel-universal
+      - name: Build and package
+        run: |
+          set -eu
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --features gui,menubar --target "$t"
+            scripts/package-release.sh "$t" "$TAG" dist
+          done
+      - name: Upload to release
+        if: ${{ !inputs.dry_run }}
+        run: gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.sha256 --clobber
+      - name: Keep the files (dry run)
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.*
 
   homebrew:
-    needs: [release-please, build]
+    needs: [release-please, linux, mac, mac-fallback]
+    if: >-
+      ${{ always() && !inputs.dry_run
+          && needs.linux.result == 'success'
+          && (needs.mac.result == 'success' || needs.mac-fallback.result == 'success') }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.release-please.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+      - name: Check that every file is on the release
+        run: |
+          set -eu
+          have=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          missing=0
+          for t in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+            for f in "diskdiet-$TAG-$t.tar.gz" "diskdiet-$TAG-$t.tar.gz.sha256"; do
+              echo "$have" | grep -qxF "$f" || { echo "missing: $f"; missing=1; }
+            done
+          done
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            for f in "diskdiet-app-$TAG-$t.zip" "diskdiet-app-$TAG-$t.zip.sha256"; do
+              echo "$have" | grep -qxF "$f" || { echo "missing: $f"; missing=1; }
+            done
+          done
+          echo "$have" | grep -qE '^diskdiet_.*_amd64\.deb$' || { echo "missing: .deb"; missing=1; }
+          if [ "$missing" -ne 0 ]; then
+            echo "Not updating the tap: the release is incomplete."
+            exit 1
+          fi
       - name: Update Homebrew tap (anggerari/homebrew-diskdiet)
         run: |
           if [ -z "$TAP_TOKEN" ]; then

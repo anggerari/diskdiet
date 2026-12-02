@@ -2,3 +2,5 @@
 .DS_Store
 .claude/settings.local.json
 /dist
+integrations/raycast/node_modules/
+integrations/raycast/package-lock.json

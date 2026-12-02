@@ -40,10 +40,16 @@ const CATEGORIES: [Category; 5] = [
 ];
 
 /// "Find" sections: looked at on request, never selected for you.
-const FIND: [Category; 3] = [Category::Dupes, Category::Apps, Category::Personal];
+const FIND: [Category; 5] = [
+    Category::Dupes,
+    Category::Apps,
+    Category::Personal,
+    Category::Vms,
+    Category::Files,
+];
 
 /// Order of `App::include`.
-const INCLUDE: [Category; 8] = [
+const INCLUDE: [Category; 10] = [
     Category::Project,
     Category::Cache,
     Category::Ai,
@@ -52,6 +58,8 @@ const INCLUDE: [Category; 8] = [
     Category::Dupes,
     Category::Apps,
     Category::Personal,
+    Category::Vms,
+    Category::Files,
 ];
 
 fn include_index(c: Category) -> usize {
@@ -83,6 +91,11 @@ fn main() -> eframe::Result {
             if std::env::var_os("DISKDIET_SNAPSHOT_FIND").is_some() {
                 app.include[include_index(Category::Dupes)] = true;
                 app.include[include_index(Category::Personal)] = true;
+                app.include[include_index(Category::Vms)] = true;
+                app.include[include_index(Category::Files)] = true;
+                app.installers = true;
+                app.screenshots = true;
+                app.similar = true;
             }
             app.start_update_check(&cc.egui_ctx);
             // `diskdiet-gui --scan [folders...]` starts scanning right away.
@@ -228,6 +241,8 @@ struct Shared {
     progress: (usize, usize),
     done: Option<Finished>,
     restored: Option<Result<undo::Restored, String>>,
+    /// "Archive instead of deleting": the rows it covered and the outcome.
+    archived: Option<(Vec<usize>, Result<String, String>)>,
     update: Option<String>,
     /// Explore view: folder -> children measured so far, and whether done.
     explore: std::collections::HashMap<PathBuf, (Vec<diskdiet::explore::Entry>, bool)>,
@@ -256,7 +271,18 @@ struct App {
     // settings
     paths: Vec<String>,
     new_path: String,
-    include: [bool; 8],
+    include: [bool; 10],
+    /// Duplicates: also similar photos.
+    similar: bool,
+    similar_distance: u32,
+    vm_days: u32,
+    /// Old files: which finders (saved as `installers` / `screenshots`).
+    installers: bool,
+    screenshots: bool,
+    shot_days: u32,
+    archive_dir: String,
+    /// Folders that grew since about a week ago.
+    grew: Vec<diskdiet::diff::Change>,
     older_days: u32,
     min_mb: u32,
     git: bool,
@@ -330,12 +356,20 @@ struct AutoSettings {
     /// Low-space alert below this many GB; 0 = off.
     alert_gb: u32,
     notify: bool,
+    /// Clean when the disk will be full within this many days; 0 = off.
+    before_full_days: u32,
 }
 
 impl AutoSettings {
     /// Read what's installed now.
     fn load(home: &Path, cfg: &Config) -> Self {
         let notify = cfg.notify_after_clean.unwrap_or(true);
+        let before_full_days = cfg
+            .clean_before_full
+            .as_deref()
+            .and_then(|s| diskdiet::util::parse_duration(s).ok())
+            .map(|d| (d.as_secs() / 86_400) as u32)
+            .unwrap_or(0);
         let alert_gb = diskdiet::service::read(home, "alert")
             .and_then(|j| {
                 let i = j.args.iter().position(|a| a == "--below")?;
@@ -356,6 +390,7 @@ impl AutoSettings {
                 trash: plan.trash,
                 alert_gb,
                 notify,
+                before_full_days,
             },
             None => AutoSettings {
                 on: false,
@@ -365,6 +400,7 @@ impl AutoSettings {
                 trash: cfg.trash,
                 alert_gb,
                 notify,
+                before_full_days,
             },
         }
     }
@@ -501,14 +537,27 @@ fn describe(item: &Item, home: &Path, smart: bool) -> RowView {
                 pills.push(("shown only".to_string(), Tone::Neutral));
             }
             let (icon, color) = match e.group {
-                Group::Dev => (Icon::Layers, theme::CACHE_SLATE),
+                Group::Dev => match e.tool {
+                    "nvm" | "fnm" | "pyenv" | "rustup" | "goenv" | "gvm" | "SDKMAN!" => {
+                        (Icon::Wrench, theme::CACHE_SLATE)
+                    }
+                    "Logs" | "Crash reports" | "journald" => (Icon::Scroll, theme::CACHE_SLATE),
+                    _ => (Icon::Layers, theme::CACHE_SLATE),
+                },
                 Group::Git => (Icon::Folder, theme::kind_color("git")),
+                Group::Dupe if e.tool == "Similar photo" => (Icon::Photo, theme::FILE_TAN),
                 Group::Dupe => (Icon::Copy, theme::FILE_TAN),
                 Group::App => (Icon::App, theme::DOCKER_BLUE),
                 Group::Personal => (Icon::Person, theme::FILE_TAN),
                 Group::Model | Group::Tool => (Icon::Sparkle, theme::AI_VIOLET),
+                Group::Vm => (Icon::Monitor, theme::DOCKER_BLUE),
+                Group::Files if e.tool == "Installer" => (Icon::Package, theme::FILE_TAN),
+                Group::Files => (Icon::Camera, theme::FILE_TAN),
             };
-            let plain = matches!(e.group, Group::Dev | Group::Git | Group::Dupe | Group::App);
+            let plain = matches!(
+                e.group,
+                Group::Dev | Group::Git | Group::Dupe | Group::App | Group::Vm | Group::Files
+            );
             (
                 if plain || e.group == Group::Personal {
                     e.name.clone()
@@ -595,6 +644,8 @@ fn category_icon(c: Option<Category>) -> Icon {
         Some(Category::Dupes) => Icon::Copy,
         Some(Category::Apps) => Icon::App,
         Some(Category::Personal) => Icon::Person,
+        Some(Category::Vms) => Icon::Monitor,
+        Some(Category::Files) => Icon::Camera,
     }
 }
 
@@ -818,6 +869,8 @@ impl App {
             cfg.paths.clone()
         };
         let auto = AutoSettings::load(&home, &cfg);
+        let (installers, screenshots) = (cfg.installers, cfg.screenshots);
+        let archive_dir = cfg.archive_dir.clone().unwrap_or_default();
         App {
             disk: disk_space(&home),
             stats: stats::load(),
@@ -836,7 +889,26 @@ impl App {
             cfg,
             paths,
             new_path: String::new(),
-            include: [true, true, true, true, false, false, true, false],
+            include: [
+                true,
+                true,
+                true,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false,
+                installers || screenshots,
+            ],
+            similar: false,
+            similar_distance: opts.similar_distance,
+            vm_days: opts.vm_unused_days,
+            installers,
+            screenshots,
+            shot_days: opts.screenshots_days,
+            archive_dir,
+            grew: grew_since_last_week(),
             git: true,
             settings_note: None,
             items: Arc::new(Vec::new()),
@@ -895,7 +967,16 @@ impl App {
             o.dupes,
             o.apps,
             o.personal,
+            o.vms,
+            _,
         ] = self.include;
+        let files = self.include[include_index(Category::Files)];
+        o.installers = files && self.installers;
+        o.screenshots = files && self.screenshots;
+        o.similar = o.dupes && self.similar;
+        o.similar_distance = self.similar_distance;
+        o.vm_unused_days = self.vm_days;
+        o.screenshots_days = self.shot_days;
         o.ai_tools = o.ai_models;
         o.git = self.git;
         o
@@ -918,6 +999,7 @@ impl App {
             };
             report("Scanning…");
             let scan = engine::gather(&opts, &cfg, &home, &report);
+            diskdiet::diff::save(&scan.folders);
             shared.lock().unwrap().scan = Some(scan);
             ctx.request_repaint();
         });
@@ -1027,9 +1109,37 @@ impl App {
             self.gone = vec![false; scan.items.len()];
             self.items = Arc::new(scan.items);
             self.scanned = true;
+            self.grew = grew_since_last_week();
             self.phase = Phase::Idle;
             self.kind_filter = None;
             self.disk = disk_space(&self.home);
+        }
+        if let Some((rows, res)) = s.archived.take() {
+            self.toast = Some(match res {
+                Ok(msg) => {
+                    for i in rows {
+                        self.gone[i] = true;
+                        self.selected[i] = false;
+                    }
+                    self.last_undo = undo::last_restorable();
+                    Toast {
+                        ok: true,
+                        title: msg,
+                        body: "Undo unpacks it again.".into(),
+                        errors: Vec::new(),
+                        undo: self.last_undo.as_ref().map(|c| c.at),
+                        unhide: None,
+                    }
+                }
+                Err(e) => Toast {
+                    ok: false,
+                    title: "Couldn't archive that project".into(),
+                    body: e,
+                    errors: Vec::new(),
+                    undo: None,
+                    unhide: None,
+                },
+            });
         }
         if let Some(res) = s.restored.take() {
             self.last_undo = undo::last_restorable();
@@ -1411,6 +1521,9 @@ impl App {
                 Ok("dupes") => self.view = View::Cleanup(Some(Category::Dupes)),
                 Ok("apps") => self.view = View::Cleanup(Some(Category::Apps)),
                 Ok("personal") => self.view = View::Cleanup(Some(Category::Personal)),
+                Ok("vms") => self.view = View::Cleanup(Some(Category::Vms)),
+                Ok("files") => self.view = View::Cleanup(Some(Category::Files)),
+                Ok("caches") => self.view = View::Cleanup(Some(Category::Cache)),
                 Ok("report") => self.view = View::Report,
                 Ok("stats") => self.view = View::Stats,
                 Ok("projects") => self.view = View::Cleanup(Some(Category::Project)),
@@ -2458,6 +2571,58 @@ impl App {
         Arc::make_mut(&mut self.items)[i] = item;
     }
 
+    /// "Archive instead of deleting": pack row `i`'s project into a
+    /// .tar.zst, check it, then remove the folder (in the background).
+    fn start_archive(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(project) = self.rows[i]
+            .reveal
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        let rows: Vec<usize> = (0..self.rows.len())
+            .filter(|&k| {
+                self.rows[k]
+                    .reveal
+                    .as_ref()
+                    .is_some_and(|r| r.starts_with(&project))
+            })
+            .collect();
+        let (home, cfg) = (self.home.clone(), self.cfg.clone());
+        let (shared, ctx) = (self.shared.clone(), ctx.clone());
+        self.toast = Some(Toast {
+            ok: true,
+            title: format!("Archiving {}…", pretty_path(&project, &home)),
+            body: String::new(),
+            errors: Vec::new(),
+            undo: None,
+            unhide: None,
+        });
+        std::thread::spawn(move || {
+            let res = (|| -> anyhow::Result<String> {
+                let out = cfg.archive_dir.as_deref().map(|d| expand_tilde(d, &home));
+                let before = diskdiet::util::dir_size(&project);
+                let packed = diskdiet::archive::archive(&project, out.as_deref(), &cfg.rules)?;
+                let size = std::fs::metadata(&packed.archive)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let _ = stats::record(before.saturating_sub(size), 0, 1, "archive");
+                undo::record_archive(&packed.archive, &project, before)?;
+                Ok(format!(
+                    "Archived to {} ({}), freed {}",
+                    pretty_path(&packed.archive, &home),
+                    human_bytes(size),
+                    human_bytes(before.saturating_sub(size))
+                ))
+            })()
+            .map_err(|e| format!("{e:#}"));
+            shared.lock().unwrap().archived = Some((rows, res));
+            ctx.request_repaint();
+        });
+    }
+
     /// Projects: remember a per-project rule and apply it to this row.
     fn add_rule(&mut self, i: usize, keep: Option<String>, days: Option<u32>) {
         let Some(project) = self.rows[i].reveal.as_ref().and_then(|p| p.parent()) else {
@@ -2553,6 +2718,7 @@ impl App {
         self.toast_banner(ui, p);
         if cat.is_none() && !self.review_only {
             self.overview(ui, p);
+            self.grew_card(ui, p);
         }
         if cat == Some(Category::Personal) && self.needs_access {
             self.access_card(ui, p);
@@ -2610,6 +2776,7 @@ impl App {
         let mut delete_one: Option<usize> = None;
         let mut hide_one: Option<usize> = None;
         let mut keep_copy: Option<usize> = None;
+        let mut archive_one: Option<usize> = None;
         let mut rule: Option<(usize, Option<String>, Option<u32>)> = None;
         let mut sort_click: Option<SortKey> = None;
         let sort = self.sort;
@@ -2994,6 +3161,10 @@ impl App {
                                                 ui.close();
                                             }
                                         }
+                                        if ui.button("Archive instead of deleting").clicked() {
+                                            archive_one = Some(i);
+                                            ui.close();
+                                        }
                                         ui.menu_button(
                                             "Clean this project only when untouched for",
                                             |ui| {
@@ -3056,6 +3227,9 @@ impl App {
         }
         if let Some(i) = keep_copy {
             self.keep_copy(i);
+        }
+        if let Some(i) = archive_one {
+            self.start_archive(ui.ctx(), i);
         }
         if let Some((i, keep, days)) = rule {
             self.add_rule(i, keep, days);
@@ -3774,6 +3948,25 @@ impl App {
                     );
                 },
             );
+            setting_row(
+                ui,
+                p,
+                "Clean before the disk fills up",
+                "When the trend says the disk is full within this time, clean what's safe (same as automatic cleanup) and tell you. Uses the hourly free-space check.",
+                |ui| {
+                    let label = |d: u32| match d {
+                        0 => "Off".to_string(),
+                        d => format!("Within {d} days"),
+                    };
+                    egui::ComboBox::from_id_salt("before-full")
+                        .selected_text(label(a.before_full_days))
+                        .show_ui(ui, |ui| {
+                            for d in [0u32, 3, 7, 14] {
+                                ui.selectable_value(&mut a.before_full_days, d, label(d));
+                            }
+                        });
+                },
+            );
             ui.add_space(6.0);
             let changed = *a != installed;
             ui.horizontal(|ui| {
@@ -3814,17 +4007,26 @@ impl App {
             } else {
                 service::remove(&home, "clean")?;
             }
-            if a.alert_gb > 0 {
+            // Cleaning before full runs from the hourly alert job.
+            let alert_gb = if a.before_full_days > 0 && a.alert_gb == 0 {
+                20
+            } else {
+                a.alert_gb
+            };
+            config::set_str(
+                &home,
+                "clean_before_full",
+                (a.before_full_days > 0)
+                    .then(|| format!("{}d", a.before_full_days))
+                    .as_deref(),
+            )?;
+            if alert_gb > 0 {
                 service::install(
                     &home,
                     &service::Job {
                         name: "alert",
                         every: Duration::from_secs(3600),
-                        args: vec![
-                            "alert".into(),
-                            "--below".into(),
-                            format!("{}GB", a.alert_gb),
-                        ],
+                        args: vec!["alert".into(), "--below".into(), format!("{alert_gb}GB")],
                     },
                 )?;
             } else {
@@ -4010,6 +4212,8 @@ impl App {
                     "Identical files in Downloads, Desktop, Documents, Pictures and Movies. Never selected for you.",
                     "Apps you haven't opened in 90 days, and leftovers of deleted apps. Never selected for you.",
                     "iPhone backups, Mail and Messages attachments, Time Machine snapshots. Never selected for you.",
+                    "Parallels and VirtualBox machines not started in a while. Never selected for you.",
+                    "Installers whose app is installed, old screenshots. Never selected for you.",
                 ];
                 for (k, c) in INCLUDE.iter().enumerate() {
                     let mut v = self.include[k];
@@ -4047,6 +4251,46 @@ impl App {
                     },
                 );
                 self.older_days = days;
+                let perm = if cfg!(target_os = "macos") {
+                    " macOS may ask for permission the first time."
+                } else {
+                    ""
+                };
+                let mut v = self.similar;
+                setting_row(ui, p, "Similar photos", "With Duplicates: resized or re-saved copies of the same JPEG or PNG. The biggest one is kept.", |ui| {
+                    toggle(ui, &mut v, p);
+                });
+                self.similar = v;
+                let mut v = self.installers;
+                setting_row(ui, p, "Old installers", &format!("With Old files: .dmg, .pkg, .zip and .xip in Downloads whose app is installed.{perm}"), |ui| {
+                    toggle(ui, &mut v, p);
+                });
+                self.installers = v;
+                let mut v = self.screenshots;
+                setting_row(ui, p, "Old screenshots", &format!("With Old files: screenshots and screen recordings.{perm}"), |ui| {
+                    toggle(ui, &mut v, p);
+                });
+                self.screenshots = v;
+                let mut n = self.shot_days;
+                setting_row(ui, p, "Screenshots older than", "", |ui| {
+                    ui.add(egui::DragValue::new(&mut n).range(1..=3650).suffix(" days"));
+                });
+                self.shot_days = n;
+                let mut n = self.vm_days;
+                setting_row(ui, p, "VMs not started for", "", |ui| {
+                    ui.add(egui::DragValue::new(&mut n).range(1..=3650).suffix(" days"));
+                });
+                self.vm_days = n;
+                let mut n = self.similar_distance;
+                setting_row(ui, p, "How similar photos must be", "0 = identical pixels; higher finds more, with more mistakes.", |ui| {
+                    ui.add(egui::DragValue::new(&mut n).range(0..=16));
+                });
+                self.similar_distance = n;
+                let mut dir = self.archive_dir.clone();
+                setting_row(ui, p, "Archive projects to", "Where “Archive instead of deleting” writes .tar.zst files. Empty: next to the project.", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut dir).hint_text("next to the project").desired_width(200.0));
+                });
+                self.archive_dir = dir;
                 let mut mb = self.min_mb;
                 setting_row(ui, p, "Hide items smaller than", "", |ui| {
                     ui.add(egui::DragValue::new(&mut mb).range(0..=100_000).suffix(" MB"));
@@ -4161,7 +4405,18 @@ impl App {
                         ("smart_caches", toml::Value::Boolean(self.smart)),
                         ("update_check", toml::Value::Boolean(self.update_check)),
                         ("min_size", toml::Value::String(format!("{}MB", self.min_mb))),
+                        ("installers", toml::Value::Boolean(self.installers)),
+                        ("screenshots", toml::Value::Boolean(self.screenshots)),
+                        ("screenshots_days", toml::Value::Integer(self.shot_days.into())),
+                        ("vm_unused_days", toml::Value::Integer(self.vm_days.into())),
+                        ("similar_distance", toml::Value::Integer(self.similar_distance.into())),
                     ];
+                    if !self.archive_dir.trim().is_empty() {
+                        vals.push((
+                            "archive_dir",
+                            toml::Value::String(self.archive_dir.trim().to_string()),
+                        ));
+                    }
                     if self.older_days > 0 {
                         vals.push((
                             "older_than",
@@ -4237,6 +4492,18 @@ impl App {
     }
 }
 
+/// Folders that grew since the scan about a week ago, biggest growth first.
+fn grew_since_last_week() -> Vec<diskdiet::diff::Change> {
+    let snaps = diskdiet::diff::load();
+    diskdiet::diff::pick(&snaps, 7)
+        .map(|(a, b)| diskdiet::diff::collapse(diskdiet::diff::diff(a, b)))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.change > 0)
+        .take(5)
+        .collect()
+}
+
 fn category_color(c: Category, p: &Palette) -> Color32 {
     match c {
         Category::Project => p.accent,
@@ -4244,7 +4511,8 @@ fn category_color(c: Category, p: &Palette) -> Color32 {
         Category::Ai => theme::AI_VIOLET,
         Category::Docker => theme::DOCKER_BLUE,
         Category::Big | Category::Dupes | Category::Personal => theme::FILE_TAN,
-        Category::Apps => theme::DOCKER_BLUE,
+        Category::Apps | Category::Vms => theme::DOCKER_BLUE,
+        Category::Files => theme::FILE_TAN,
     }
 }
 
@@ -4508,6 +4776,46 @@ impl App {
         ui.add_space(10.0);
     }
 
+    /// Overview: the folders that grew most since about a week ago.
+    fn grew_card(&self, ui: &mut Ui, p: &Palette) {
+        if self.grew.is_empty() {
+            return;
+        }
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                icons::icon(ui, Icon::Chart, 14.0, p.dim);
+                ui.label(RichText::new("Grew since last week").strong().color(p.text));
+            });
+            ui.add_space(4.0);
+            for c in &self.grew {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("+{}", human_bytes(c.change.unsigned_abs())))
+                            .monospace()
+                            .size(12.0)
+                            .color(p.warn),
+                    );
+                    ui.label(
+                        RichText::new(pretty_path(&c.path, &self.home))
+                            .size(12.0)
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} → {}",
+                            human_bytes(c.before),
+                            human_bytes(c.after)
+                        ))
+                        .size(11.5)
+                        .color(p.faint),
+                    );
+                });
+            }
+        });
+        ui.add_space(10.0);
+    }
+
     /// A Find section that isn't turned on yet: what it does, and a button.
     fn find_intro(&mut self, ui: &mut Ui, c: Category, p: &Palette) {
         let ctx = ui.ctx().clone();
@@ -4531,6 +4839,26 @@ impl App {
                     "Nothing is selected for you",
                 ],
                 "Look at my apps",
+            ),
+            Category::Vms => (
+                "Virtual machines",
+                "Parallels and VirtualBox machines you haven't started in a while.",
+                &[
+                    "Not started for 30 days (change it in Settings)",
+                    "UTM and OrbStack keep theirs in a sandbox: you get a note on where to look",
+                    "Nothing is selected for you. Picked VMs go to the Trash",
+                ],
+                "Look for VMs",
+            ),
+            Category::Files => (
+                "Old files",
+                "Installers you already used, and old screenshots and screen recordings.",
+                &[
+                    "Installers in Downloads whose app is already installed",
+                    "Screenshots and recordings older than 30 days, grouped by month",
+                    "Nothing is selected for you. Picked files go to the Trash",
+                ],
+                "Look for old files",
             ),
             _ => (
                 "Personal",
@@ -4565,11 +4893,31 @@ impl App {
                 });
             });
             ui.add_space(14.0);
+            if c == Category::Dupes {
+                ui.checkbox(&mut self.similar, "Also find similar photos (JPEG, PNG)");
+                ui.add_space(8.0);
+            }
             let idle = self.phase == Phase::Idle;
             if primary_button(ui, &format!("   {button}   "), p.accent, p.on_accent, idle).clicked()
             {
                 self.include[include_index(c)] = true;
+                if c == Category::Files {
+                    // Remember the choice: it stays on until turned off in Settings.
+                    self.installers = true;
+                    self.screenshots = true;
+                    let _ = config::set_bool(&self.home, "installers", true);
+                    let _ = config::set_bool(&self.home, "screenshots", true);
+                    self.cfg = Config::load(&self.home).unwrap_or_default();
+                }
                 self.start_scan(&ctx);
+            }
+            if c == Category::Files && cfg!(target_os = "macos") {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("macOS may ask whether Disk Diet can read Downloads and Desktop the first time.")
+                        .size(11.5)
+                        .color(p.faint),
+                );
             }
             if c == Category::Personal && cfg!(target_os = "macos") {
                 ui.add_space(8.0);

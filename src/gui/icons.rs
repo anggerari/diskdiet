@@ -36,6 +36,18 @@ pub enum Icon {
     Person,
     /// Report: a page with lines.
     Report,
+    /// Old toolchains: a wrench.
+    Wrench,
+    /// Virtual machines: a monitor.
+    Monitor,
+    /// Logs and crash reports: a scroll.
+    Scroll,
+    /// Installers: a box with an arrow into it.
+    Package,
+    /// Screenshots: a camera.
+    Camera,
+    /// Similar photos: a picture with a mountain.
+    Photo,
 }
 
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -246,6 +258,76 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             for y in [0.32, 0.5, 0.68] {
                 line(vec![p(0.33, y), p(0.67, y)]);
             }
+        }
+        Icon::Wrench => {
+            line(vec![p(0.18, 0.82), p(0.56, 0.44)]);
+            let jaw: Vec<Pos2> = (0..=10)
+                .map(|k| {
+                    let t = (-40.0 + 260.0 * k as f32 / 10.0).to_radians();
+                    p(0.66 + 0.2 * t.cos(), 0.34 + 0.2 * t.sin())
+                })
+                .collect();
+            line(jaw);
+        }
+        Icon::Monitor => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.1, 0.18), p(0.9, 0.7)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            line(vec![p(0.5, 0.7), p(0.5, 0.84)]);
+            line(vec![p(0.3, 0.86), p(0.7, 0.86)]);
+        }
+        Icon::Scroll => {
+            closed(vec![
+                p(0.25, 0.12),
+                p(0.75, 0.12),
+                p(0.75, 0.88),
+                p(0.25, 0.88),
+            ]);
+            for (y, w) in [(0.3, 0.5), (0.45, 0.38), (0.6, 0.5), (0.75, 0.3)] {
+                line(vec![p(0.35, y), p(0.35 + w * 0.6, y)]);
+            }
+        }
+        Icon::Package => {
+            closed(vec![
+                p(0.15, 0.45),
+                p(0.85, 0.45),
+                p(0.85, 0.88),
+                p(0.15, 0.88),
+            ]);
+            line(vec![p(0.5, 0.08), p(0.5, 0.62)]);
+            line(vec![p(0.36, 0.48), p(0.5, 0.62), p(0.64, 0.48)]);
+        }
+        Icon::Camera => {
+            closed(vec![
+                p(0.1, 0.3),
+                p(0.32, 0.3),
+                p(0.4, 0.18),
+                p(0.6, 0.18),
+                p(0.68, 0.3),
+                p(0.9, 0.3),
+                p(0.9, 0.82),
+                p(0.1, 0.82),
+            ]);
+            painter.circle_stroke(p(0.5, 0.56), s * 0.15, stroke);
+        }
+        Icon::Photo => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.1, 0.18), p(0.9, 0.82)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            line(vec![
+                p(0.18, 0.74),
+                p(0.42, 0.46),
+                p(0.58, 0.62),
+                p(0.68, 0.52),
+                p(0.82, 0.74),
+            ]);
+            painter.circle_stroke(p(0.68, 0.34), s * 0.06, stroke);
         }
     }
 }
